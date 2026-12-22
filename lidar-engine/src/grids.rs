@@ -26,6 +26,7 @@ pub fn read_geotiff(path: &Path) -> Result<Dem> {
     let nodata = d.get_tag_ascii_string(Tag::Unknown(42113)).ok().and_then(|s| s.trim().parse::<f64>().ok());
     let keys = d.get_tag_u32_vec(Tag::Unknown(34735)).ok();
     let (mut epsg, mut model, mut pixel_is_point) = (None, 0u32, false);
+    let (mut fh, mut fv) = (1.0f64, 1.0f64);
     if let Some(k) = keys {
         let n = *k.get(3).unwrap_or(&0) as usize;
         for i in 0..n {
@@ -40,6 +41,8 @@ pub fn read_geotiff(path: &Path) -> Result<Dem> {
             match id {
                 1024 => model = val,                       // 1 projected, 2 geographic
                 1025 => pixel_is_point = val == 2,
+                3076 => fh = crate::las::linear_unit_code(val as u16).unwrap_or(1.0),
+                4099 => fv = crate::las::linear_unit_code(val as u16).unwrap_or(1.0),
                 3072 if val != 32767 => epsg = Some(val),   // projected CS
                 2048 if val != 32767 && epsg.is_none() => epsg = Some(val),
                 _ => {}
@@ -82,9 +85,16 @@ pub fn read_geotiff(path: &Path) -> Result<Dem> {
     if data.len() < w * h {
         return Err("multi-band GeoTIFF not supported; supply a single-band elevation raster".into());
     }
-    let data = data[..w * h].to_vec();
+    let mut data = data[..w * h].to_vec();
+    if fv != 1.0 {
+        data.iter_mut().for_each(|v| *v *= fv as f32);
+    }
     let lat_c = max_y - sy * h as f64 / 2.0;
-    let (mx, my) = metric_cell(sx, sy, geographic, lat_c);
+    let (mut mx, mut my) = metric_cell(sx, sy, geographic, lat_c);
+    if !geographic {
+        mx *= fh;
+        my *= fh;
+    }
     Ok(Dem { w, h, res_x: sx, res_y: sy, min_x, max_y, metric_x: mx, metric_y: my, epsg, data })
 }
 

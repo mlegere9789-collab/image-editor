@@ -39,6 +39,8 @@ pub struct Accum {
     /// Lowest: min z.  Surface: max z.  unused for Class
     pub ext: Vec<f32>,
     pub points_binned: u64,
+    pub fh: f64,
+    pub fv: f64,
 }
 
 impl Accum {
@@ -63,6 +65,8 @@ impl Accum {
                 Mode::Surface => vec![f32::NEG_INFINITY; n],
             },
             points_binned: 0,
+            fh: info.h_unit_m,
+            fv: info.v_unit_m,
         })
     }
 
@@ -160,7 +164,10 @@ impl Accum {
                 Mode::Surface => if self.ext[i].is_finite() { self.ext[i] } else { f32::NAN },
             };
         }
-        Dem { w: self.w, h: self.h, res_x: self.res, res_y: self.res, min_x: self.min_x, max_y: self.max_y, metric_x: self.res, metric_y: self.res, epsg, data }
+        if self.fv != 1.0 {
+            data.iter_mut().for_each(|v| *v *= self.fv as f32);
+        }
+        Dem { w: self.w, h: self.h, res_x: self.res, res_y: self.res, min_x: self.min_x, max_y: self.max_y, metric_x: self.res * self.fh, metric_y: self.res * self.fh, epsg, data }
     }
 }
 

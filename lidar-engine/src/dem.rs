@@ -218,11 +218,17 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
             }
         };
     });
+    // heights to metres, and cell size in metres (for slope, ground filter, contours)
+    let (fh, fv) = (info.h_unit_m, info.v_unit_m);
+    if fv != 1.0 {
+        let k = fv as f32;
+        data.par_iter_mut().for_each(|d| *d *= k);
+    }
     if mode == GroundMode::Lowest && (want_filter || (fell_back && o.filter_unclassified)) {
         let t = Instant::now();
         let mut filled = data.clone();
         crate::fill::push_pull(&mut filled, w, h);
-        let gnd = crate::ground::pmf(&filled, w, h, &crate::ground::PmfParams::for_cell(res));
+        let gnd = crate::ground::pmf(&filled, w, h, &crate::ground::PmfParams::for_cell(res * fh));
         let removed = data.par_iter_mut().zip(gnd.par_iter()).map(|(d, g)| if !*g && d.is_finite() { *d = f32::NAN; 1u64 } else { 0 }).sum::<u64>();
         if o.verbose {
             eprintln!("  ground filter: removed {:.1}% of cells as buildings/vegetation in {:.2}s", 100.0 * removed as f64 / n as f64, t.elapsed().as_secs_f64());
@@ -236,6 +242,6 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
         );
     }
     Ok(Dem {
-        w, h, res_x: res, res_y: res, min_x, max_y, metric_x: res, metric_y: res, epsg: info.epsg, data,
+        w, h, res_x: res, res_y: res, min_x, max_y, metric_x: res * fh, metric_y: res * fh, epsg: info.epsg, data,
     })
 }

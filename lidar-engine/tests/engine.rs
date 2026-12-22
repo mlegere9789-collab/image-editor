@@ -422,3 +422,62 @@ fn small_local_coordinates_are_not_mistaken_for_degrees() {
     assert!(convert::to_las(&d.join("deg.csv"), &d.join("d.las")).unwrap().reprojected);
     let _ = std::fs::remove_dir_all(d);
 }
+
+// ---- units (feet) -----------------------------------------------------------------------------------
+
+#[test]
+fn units_are_read_from_wkt_without_confusing_angular_units() {
+    use lidar_engine::las::units_from_wkt;
+    // NAD83 / Massachusetts Mainland (ftUS) + NAVD88 height (ftUS)
+    let ft = r#"COMPD_CS["NAD83 / Massachusetts Mainland (ftUS) + NAVD88 height (ftUS)",PROJCS["NAD83 / Massachusetts Mainland (ftUS)",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Conformal_Conic_2SP"],PARAMETER["false_easting",656166.667],UNIT["US survey foot",0.304800609601219,AUTHORITY["EPSG","9003"]],AUTHORITY["EPSG","2249"]],VERT_CS["NAVD88 height (ftUS)",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["US survey foot",0.304800609601219,AUTHORITY["EPSG","9003"]],AXIS["Gravity-related height",UP]]]"#;
+    let (h, v) = units_from_wkt(ft);
+    assert!((h.unwrap() - 0.3048006096).abs() < 1e-9 && (v.unwrap() - 0.3048006096).abs() < 1e-9, "{h:?} {v:?}");
+    // metres horizontally, international feet vertically (a real-world mix)
+    let mix = r#"COMPD_CS["x",PROJCS["UTM",GEOGCS["NAD83",UNIT["degree",0.0174532925199433]],UNIT["metre",1]],VERT_CS["h",UNIT["foot",0.3048]]]"#;
+    assert_eq!(units_from_wkt(mix), (Some(1.0), Some(0.3048)));
+    // WKT2 spelling
+    let w2 = r#"PROJCRS["p",BASEGEOGCRS["b",ANGLEUNIT["degree",0.0174532925199433]],CONVERSION["c"],CS[Cartesian,2],LENGTHUNIT["metre",1]]"#;
+    assert_eq!(units_from_wkt(w2).0, Some(1.0));
+    assert_eq!(units_from_wkt("GEOGCS[\"WGS 84\",UNIT[\"degree\",0.0174532925199433]]"), (None, None));
+}
+
+#[test]
+fn feet_data_is_converted_so_heights_and_slopes_are_right() {
+    use std::io::Write;
+    let d = tmpdir("feet");
+    let (h_code, v_code) = (9003u16, 9003u16); // US survey foot both ways
+    // GeoKey directory: projected, linear units = ftUS, vertical units = ftUS
+    let mut gk = Vec::new();
+    for v in [1u16, 1, 0, 3, 1024, 0, 1, 1, 3076, 0, 1, h_code, 4099, 0, 1, v_code] { gk.extend_from_slice(&v.to_le_bytes()); }
+    let mut vlr = vec![0u8; 54];
+    vlr[2..17].copy_from_slice(b"LASF_Projection");
+    vlr[18..20].copy_from_slice(&34735u16.to_le_bytes());
+    vlr[20..22].copy_from_slice(&(gk.len() as u16).to_le_bytes());
+    vlr.extend_from_slice(&gk);
+    // plane rising 0.5 ft per ft eastwards, one ground point per square foot over 100 x 100 ft
+    let n = 100 * 100u64;
+    let mut f = std::fs::File::create(d.join("ft.las")).unwrap();
+    synth::write_header(&mut f, n, false, 1, 227 + vlr.len() as u32, 1, [0.0; 3], [0.0, 0.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+    f.write_all(&vlr).unwrap();
+    for i in 0..100 { for j in 0..100 {
+        let (x, y, z) = (i as f64 + 0.5, j as f64 + 0.5, 0.5 * (i as f64 + 0.5));
+        for v in [x, y, z] { f.write_all(&((v / 0.01).round() as i32).to_le_bytes()).unwrap(); }
+        let mut rest = [0u8; 16];
+        rest[3] = 2; // class byte (offset 15) = ground
+        f.write_all(&rest[..16]).unwrap();
+    } }
+    drop(f);
+    let mut r = std::fs::File::open(d.join("ft.las")).unwrap();
+    let (info, _) = lidar_engine::las::read_info(&mut r).unwrap();
+    assert!((info.h_unit_m - 1200.0 / 3937.0).abs() < 1e-9 && (info.v_unit_m - 1200.0 / 3937.0).abs() < 1e-9, "{:?}", (info.h_unit_m, info.v_unit_m));
+    let dem = build2(&d.join("ft.las"), &B2 { res: Some(1.0), verbose: false, ..Default::default() }).unwrap();
+    let k = 1200.0 / 3937.0;
+    assert!((dem.metric_x - k).abs() < 1e-9, "cell size in metres");
+    // height at the middle: x = 50.5 ft -> 25.25 ft -> metres
+    let mid = dem.data[50 * dem.w + 50];
+    assert!((mid as f64 - 0.5 * (50.0 + 0.5) * k).abs() < 0.02, "height in metres: {mid}");
+    let (gx, gn) = layers::gradients(&dem);
+    let slope = layers::slope_deg(&gx, &gn, 1.0)[50 * dem.w + 50];
+    assert!((slope - 0.5f32.atan().to_degrees()).abs() < 0.3, "slope {slope} should be atan(0.5)=26.57 whatever the units");
+    let _ = std::fs::remove_dir_all(d);
+}

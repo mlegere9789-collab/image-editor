@@ -27,6 +27,9 @@ pub struct LasInfo {
     /// LAS 1.4: absolute offset and count of extended VLRs (USGS stores the CRS WKT there)
     pub evlr_start: u64,
     pub num_evlrs: u32,
+    /// Metres per horizontal / vertical CRS unit (1.0 = metres; 0.3048 = foot, 0.3048006 = US survey foot)
+    pub h_unit_m: f64,
+    pub v_unit_m: f64,
 }
 
 fn u16le(b: &[u8], o: usize) -> u16 {
@@ -79,6 +82,7 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
     }
 
     let mut laz = None;
+    let (mut h_unit_m, mut v_unit_m) = (1.0f64, 1.0f64);
     let mut epsg = None;
     let mut wkt = None;
     r.seek(SeekFrom::Start(header_size as u64))?;
@@ -103,6 +107,12 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
                     let loc = u16le(&data, o + 2);
                     let val = u16le(&data, o + 6);
                     // ProjectedCSTypeGeoKey=3072, GeographicTypeGeoKey=2048
+                    if loc == 0 && key == 3076 {
+                        h_unit_m = linear_unit_code(val).unwrap_or(h_unit_m); // ProjLinearUnitsGeoKey
+                    }
+                    if loc == 0 && key == 4099 {
+                        v_unit_m = linear_unit_code(val).unwrap_or(v_unit_m); // VerticalUnitsGeoKey
+                    }
                     if loc == 0 && (key == 3072 || (key == 2048 && epsg.is_none())) && val != 32767 {
                         epsg = Some(val as u32);
                     }
@@ -120,6 +130,14 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
     if wkt.is_some() && epsg.is_none() {
         epsg = wkt.as_deref().and_then(epsg_from_wkt);
     }
+    let geokey_units = h_unit_m != 1.0 || v_unit_m != 1.0;
+    if !geokey_units {
+        if let Some(w) = &wkt {
+            let (h, v) = units_from_wkt(w);
+            h_unit_m = h.unwrap_or(1.0);
+            v_unit_m = v.unwrap_or(h_unit_m);
+        }
+    }
     // LAS 1.4: the CRS is usually a WKT record in the EVLR block at the end of the file. A truncated file simply has none.
     if epsg.is_none() && num_evlrs > 0 && evlr_start > 0 {
         let mut buf = Vec::new();
@@ -129,10 +147,17 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
             if wkt.is_none() {
                 wkt = w;
             }
+            if !geokey_units {
+                if let Some(w) = &wkt {
+                    let (h, v) = units_from_wkt(w);
+                    h_unit_m = h.unwrap_or(1.0);
+                    v_unit_m = v.unwrap_or(h_unit_m);
+                }
+            }
         }
     }
     Ok((
-        LasInfo { version, point_format, record_len, compressed, num_points, scale, offset, min, max, data_offset, epsg, wkt, evlr_start, num_evlrs },
+        LasInfo { version, point_format, record_len, compressed, num_points, scale, offset, min, max, data_offset, epsg, wkt, evlr_start, num_evlrs, h_unit_m, v_unit_m },
         laz,
     ))
 }
@@ -170,6 +195,61 @@ pub fn xyz(rec: &[u8], info: &LasInfo) -> (f64, f64, f64) {
     let y = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as f64 * info.scale[1] + info.offset[1];
     let z = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]) as f64 * info.scale[2] + info.offset[2];
     (x, y, z)
+}
+
+/// GeoTIFF linear-unit codes (ProjLinearUnitsGeoKey / VerticalUnitsGeoKey) -> metres per unit.
+pub fn linear_unit_code(code: u16) -> Option<f64> {
+    match code {
+        9001 => Some(1.0),
+        9002 => Some(0.3048),            // international foot
+        9003 => Some(1200.0 / 3937.0),   // US survey foot
+        9005 => Some(0.3047972654),      // Clarke's foot
+        9030 => Some(1852.0),            // nautical mile
+        9036 => Some(1000.0),            // kilometre
+        _ => None,
+    }
+}
+
+/// (horizontal, vertical) metres-per-unit from a WKT string; only the depth-1 UNIT of the projected / vertical CRS counts
+/// (not the angular unit of the geographic base CRS nested inside).
+pub fn units_from_wkt(wkt: &str) -> (Option<f64>, Option<f64>) {
+    fn section_unit(wkt: &str, keys: &[&str]) -> Option<f64> {
+        let bytes = wkt.as_bytes();
+        for key in keys {
+            let Some(start) = wkt.find(key) else { continue };
+            let mut depth = 0i32;
+            let mut i = start;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'[' | b'(' => depth += 1,
+                    b']' | b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+                if depth == 1 {
+                    for u in ["UNIT[", "LENGTHUNIT["] {
+                        if wkt[i..].starts_with(u) {
+                            // UNIT["name",factor,...]
+                            let rest = &wkt[i + u.len()..];
+                            if let Some(c) = rest.find(',') {
+                                let num: String = rest[c + 1..].chars().take_while(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == 'e' || *ch == 'E' || *ch == '-').collect();
+                                if let Ok(f) = num.parse::<f64>() {
+                                    return Some(f);
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+    (section_unit(wkt, &["PROJCS[", "PROJCRS[", "PROJECTEDCRS["]), section_unit(wkt, &["VERT_CS[", "VERTCRS[", "VERTICALCRS["]))
 }
 
 /// EPSG code of the HORIZONTAL CRS in a WKT string (WKT1 `AUTHORITY["EPSG","n"]` or WKT2 `ID["EPSG",n]`).

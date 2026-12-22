@@ -26,10 +26,22 @@ cargo build --release
 * **Layers** render and PNG-encode concurrently. Georeferencing via `.pgw` world files.
 * No GDAL/PROJ dependency in the core, so the same code can be built for WebAssembly later.
 
-## Inputs supported in this spike
-LAS/LAZ 1.0-1.4 (formats 0-10), GeoTIFF (single band, any common sample type, geographic or
-projected), ESRI ASCII grid, `.ldem` cache. Everything else (E57, PLY, XYZ, COPC hierarchy, ZIP,
-folders of tiles, CRS reprojection) is planned via a PDAL/GDAL fallback worker.
+## Inputs supported
+| Format | Notes |
+|---|---|
+| LAS / LAZ 1.0-1.4 (formats 0-10) | CRS and units read from GeoKeys, WKT or the end-of-file records |
+| E57 | via the `e57` crate: all scans, poses applied, spherical converted; local frame (never treated as lat/lon) |
+| XYZ / TXT / CSV / PTS | any of `, ; tab space`; optional header row picks columns (x/y/z, lon/lat, elevation, classification) |
+| PLY | ascii, binary little/big endian; vertex x/y/z (+ classification) |
+| GeoTIFF / ESRI ASCII grid | single band, units from the file, geographic rasters handled |
+| `.ldem` | this engine's DEM cache |
+
+* **Anywhere on Earth:** text/PLY files whose header names **lon/lat** columns are projected to the UTM zone of
+  their centre (never guessed from the numbers: a local frame near the origin looks identical to degrees).
+  Horizontal and vertical units (metres, international/US survey feet) are read from the file and converted,
+  so slopes, contours and the ground filter are always in metres. Polar data (> 84 degrees) is refused with a message.
+* Not supported: proprietary scanner formats (RCP, ...), LAS with a non-metre/foot CRS unit, multi-band rasters.
+  The upload page tells users to export those to LAZ.
 
 ## Measured performance (4-core sandbox, synthetic scan-ordered data)
 
@@ -153,12 +165,32 @@ the browser DEM with the native engine's DEM cell by cell:
 * Per-IP limits on login (and a per-user API ceiling of 60 req/s) in addition to the account lockout.
 * `web/terms.html` is starter text only: get it reviewed before launch.
 
+### Deploying (Docker + automatic HTTPS)
+```
+cd deploy && cp .env.example .env && $EDITOR .env      # domain, SMTP, optional Stripe
+docker compose up -d --build
+docker compose exec app cat /data/FIRST_RUN_CREDENTIALS.txt    # admin + testlogin passwords, shown once
+docker compose exec app rm  /data/FIRST_RUN_CREDENTIALS.txt
+```
+`deploy/` also has a hardened systemd unit for bare metal. The compose file publishes only Caddy (80/443); Caddy
+terminates TLS, enforces slow-body timeouts (3 min per 8 MB chunk), caps request bodies at 17 MB and overwrites
+`X-Forwarded-For`. The entrypoint (tested) bootstraps the accounts on first run and wires SMTP via `msmtp`.
+The container image itself has not been built in this sandbox (no Docker daemon): the Dockerfile's build steps
+were verified from a fresh clone (`cargo build --release && ./build-wasm.sh`, then the real entrypoint serving
+`app.html` and the wasm file with the right MIME type).
+
 Deploy notes: bind to localhost and put Caddy/nginx in front for TLS, request timeouts and
 `--trust-proxy` (only then is `X-Forwarded-For` used for lockouts). Run as an unprivileged user with the
 data directory on a disk sized for ~2x your largest allowed upload x concurrent users. State other than
 usage counts is in memory and in `data/`: a restart clears queued jobs and in-flight uploads.
 Not built yet: self-service sign-up + email verification, payments, per-IP global rate limiting, server-side
 E57/PLY/XYZ conversion, a real ground filter.
+
+## Load test (real server binary, 4 cores)
+12 users calling the API continuously (~380 req/s) while 4 users each uploaded an 80 MB LAZ and ran a job:
+0 errors, API latency p50 0.8 ms / p95 3.7 ms / p99 8.8 ms, each upload took 0.3 s, jobs ran in order (~3 s each),
+all inputs deleted afterwards. Pushing one user past 60 requests/s correctly yields 429s. (A 1,900 req/s burst
+from 12 users had p99 27 ms.) Not tested: more than 12 users, WAN-speed uploads, multi-day soak.
 
 ## Known limitations / next steps
 * Ground = class 2. Unclassified data (or `--ground filtered`) uses lowest-point-per-cell followed by a
