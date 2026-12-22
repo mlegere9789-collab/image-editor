@@ -142,6 +142,10 @@ the browser DEM with the native engine's DEM cell by cell:
 * **Isolation:** every job runs the engine as a separate process: own process group (killed whole on
   cancel/timeout), CPU / address-space / file-size rlimits, wall-clock timeout, cleared environment, and
   (best effort) a private empty network namespace. A malformed file can only crash its own job.
+  Verified: as root on a plain host the job sees only `lo`. The shipped compose file drops all capabilities,
+  which also disables that call, so inside the default container the network cut-off is NOT active; the other
+  limits are. The engine contains no network code and runs with a cleared environment; if you need the cut-off
+  inside Docker, add `cap_add: [SYS_ADMIN]` (a trade-off) or run on bare metal with the systemd unit.
 * **Downloads:** HMAC-SHA256 signed links bound to job + file name, 15 minute expiry; nothing is browsable.
   API responses are `no-store`; strict CSP, `nosniff`, no framing.
 * **Admin API:** list/create/disable/enable users, queue stats (testers get 403). Admins can't be created
