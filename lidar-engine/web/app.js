@@ -80,6 +80,7 @@ $('go').onclick = async () => {
     const i = done.info; $('status').textContent = `${i.points.toLocaleString()} points, LAS ${i.las_version}, format ${i.point_format}${i.compressed ? ' (LAZ)' : ''}. Queued...`;
     const body = { upload: up.id, layers, detail: $('detail').value, contours: $('contours').checked, preview: +$('preview').value };
     if ($('interval').value) body.interval = +$('interval').value;
+    if ($('zfactor').value) body.zfactor = +$('zfactor').value;
     const job = await api('POST', '/api/jobs', body); currentJob = job.id;
     $('bar').removeAttribute('value'); // indeterminate while processing
     await pollJob(job.id);

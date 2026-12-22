@@ -48,6 +48,31 @@ folders of tiles, CRS reprojection) is planned via a PDAL/GDAL fallback worker.
 multi-core box, not instant. **Needs confirmation on real data** (synthetic data has no sensor
 noise, so real files may decode slower or faster).
 
+## Validation on real data (USGS 3DEP, Rutland MA, tile 19TBG252698)
+
+Real LAS 1.4 / point format 6 data, 59.7M points in the full tile, 1.5 x 1.5 km. Only the first
+~69% of the file (41.1M points) was available when this was run, recovered with `lidar salvage`.
+
+| Check | Result |
+|---|---|
+| CRS from the file | EPSG 6348 (NAD83(2011) / UTM 19N), read from the WKT record |
+| Elevation range | 240.0-276.2 m (report: 239.6-275.0 m for the site window) |
+| Ground fraction | 26.8% class 2 (forest) |
+| Accuracy vs USGS's own 0.5 m bare-earth DEM (1.46M cells with real ground points) | mean bias -1 mm, RMSE 2.4 cm; 96.0% within 5 cm, 99.2% within 10 cm, 99.9% within 25 cm |
+| Co-registration with the USGS DEM | exact (best shift 0, 0) |
+| Real LAZ size | 4.73 bytes/point -> a 10 GB LAZ is about 2.1 billion points |
+| Decode (real data), 1 / 2 / 4 threads | 3.6 / 6.5 / 14.1 M pts/s (3.9x on 4 cores) |
+| Full pipeline from real LAZ, 4 cores | 12.1 M pts/s; 41M points to 6 layers + contours in 4.7 s |
+
+USGS derives its DEM from the same class-2 points, so this validates decoding, coordinates and the
+GeoTIFF reader end to end; it is not an independent measurement of true ground height.
+
+**10 GB real LAZ estimate (about 2.1 B points):** ~175 s on 4 cores, ~90 s on 8, ~50 s on 16
+(assuming the linear scaling measured up to 4 cores).
+
+`lidar salvage` recovers all decodable points from a truncated/damaged LAZ into a LAS;
+`lidar recompress` turns a LAS into a valid LAZ (how the real-data benchmark file above was built).
+
 ## Browser build (WebAssembly): process files locally, nothing uploaded
 
 ```

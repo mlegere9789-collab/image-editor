@@ -31,7 +31,7 @@ pub struct RenderOpts {
 }
 impl Default for RenderOpts {
     fn default() -> Self {
-        RenderOpts { azimuths: 8, altitude_deg: 40.0, zfactor: 1.5, lrm_radius_m: 8.0, lrm_range: None, slope_classed: true, shade_under: true, tint_range: None }
+        RenderOpts { azimuths: 8, altitude_deg: 40.0, zfactor: 2.0, lrm_radius_m: 8.0, lrm_range: None, slope_classed: true, shade_under: true, tint_range: None }
     }
 }
 

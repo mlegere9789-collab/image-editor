@@ -99,6 +99,18 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         format: u8,
     },
+    /// Recover all decodable points from a truncated/damaged LAZ into an uncompressed LAS
+    Salvage {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Compress a LAS into a valid LAZ (builds realistic benchmark files from real data)
+    Recompress {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Decode-only throughput test (no binning)
     BenchDecode { input: PathBuf },
     /// Print LAS/LAZ header info
@@ -112,6 +124,9 @@ enum Cmd {
         res: Option<f64>,
         #[arg(long, value_enum, default_value = "class")]
         ground: Ground,
+        /// Leave voids as NaN (for analysis; renders always fill)
+        #[arg(long)]
+        no_fill: bool,
     },
     /// Render PNG layers from a point cloud (.las/.laz), raster (.tif/.asc) or cache (.ldem)
     Render {
@@ -169,7 +184,7 @@ fn mode(g: Ground) -> GroundMode {
     }
 }
 
-fn load_dem(input: &Path, res: Option<f64>, g: Ground, preview: usize, max_cells: usize) -> Result<Dem> {
+fn load_dem(input: &Path, res: Option<f64>, g: Ground, preview: usize, max_cells: usize, fill_voids: bool) -> Result<Dem> {
     let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let t = Instant::now();
     let mut d = match ext.as_str() {
@@ -180,7 +195,7 @@ fn load_dem(input: &Path, res: Option<f64>, g: Ground, preview: usize, max_cells
         other => return Err(format!("unsupported input format '.{other}' (spike supports las, laz, tif, asc, ldem)").into()),
     };
     let tf = Instant::now();
-    let holes = fill::push_pull(&mut d.data, d.w, d.h);
+    let holes = if fill_voids { fill::push_pull(&mut d.data, d.w, d.h) } else { 0 };
     eprintln!("  fill : {} void cells ({:.1}%) in {:.2}s", holes, 100.0 * holes as f64 / d.data.len() as f64, tf.elapsed().as_secs_f64());
     eprintln!("  ingest total {:.2}s", t.elapsed().as_secs_f64());
     Ok(d)
@@ -266,6 +281,16 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Salvage { input, out } => {
+            let t = Instant::now();
+            let (got, declared) = lidar_engine::las::salvage(&input, &out)?;
+            eprintln!("  salvaged {} of {} points ({:.1}%) -> {} in {:.1}s", got, declared, 100.0 * got as f64 / declared as f64, out.display(), t.elapsed().as_secs_f64());
+        }
+        Cmd::Recompress { input, out } => {
+            let t = Instant::now();
+            let n = lidar_engine::las::recompress(&input, &out)?;
+            eprintln!("  wrote {} ({:.1} MB) in {:.1}s", out.display(), n as f64 / 1e6, t.elapsed().as_secs_f64());
+        }
         Cmd::BenchDecode { input } => {
             let mut r = lidar_engine::las::PointReader::open(&input, !std::env::var("FULL_DECODE").is_ok())?;
             let t = Instant::now();
@@ -283,9 +308,9 @@ fn main() -> Result<()> {
             let (i, _) = lidar_engine::las::read_info(&mut f)?;
             println!("{:#?}", i);
         }
-        Cmd::Dem { input, out, res, ground } => {
+        Cmd::Dem { input, out, res, ground, no_fill } => {
             let t = Instant::now();
-            let d = load_dem(&input, res, ground, 1, 100_000_000)?;
+            let d = load_dem(&input, res, ground, 1, 100_000_000, !no_fill)?;
             grids::write_cache(&out, &d)?;
             let (lo, hi) = d.z_range();
             eprintln!("  wrote {} ({}x{}, z {:.1}..{:.1}) total {:.2}s, peak RSS {:.0} MB", out.display(), d.w, d.h, lo, hi, t.elapsed().as_secs_f64(), rss_peak_mb());
@@ -293,7 +318,7 @@ fn main() -> Result<()> {
         Cmd::Render { input, out_dir, layers: lstr, detail, res, ground, preview, contours, interval, scale, max_pixels, max_cells, cache, zfactor } => {
             let t_all = Instant::now();
             std::fs::create_dir_all(&out_dir)?;
-            let dem = load_dem(&input, res, ground, preview, max_cells)?;
+            let dem = load_dem(&input, res, ground, preview, max_cells, true)?;
             if let Some(c) = &cache {
                 grids::write_cache(c, &dem)?;
             }

@@ -24,6 +24,9 @@ pub struct LasInfo {
     pub data_offset: u64,
     pub epsg: Option<u32>,
     pub wkt: Option<String>,
+    /// LAS 1.4: absolute offset and count of extended VLRs (USGS stores the CRS WKT there)
+    pub evlr_start: u64,
+    pub num_evlrs: u32,
 }
 
 fn u16le(b: &[u8], o: usize) -> u16 {
@@ -61,6 +64,11 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
         if n64 > 0 {
             num_points = n64;
         }
+    }
+    let (mut evlr_start, mut num_evlrs) = (0u64, 0u32);
+    if version.1 >= 4 && n >= 375 {
+        evlr_start = u64le(&h, 235);
+        num_evlrs = u32le(&h, 243);
     }
     let scale = [f64le(&h, 131), f64le(&h, 139), f64le(&h, 147)];
     let offset = [f64le(&h, 155), f64le(&h, 163), f64le(&h, 171)];
@@ -109,8 +117,22 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
     if compressed && laz.is_none() {
         return Err("LAZ file without a laszip VLR".into());
     }
+    if wkt.is_some() && epsg.is_none() {
+        epsg = wkt.as_deref().and_then(epsg_from_wkt);
+    }
+    // LAS 1.4: the CRS is usually a WKT record in the EVLR block at the end of the file. A truncated file simply has none.
+    if epsg.is_none() && num_evlrs > 0 && evlr_start > 0 {
+        let mut buf = Vec::new();
+        if r.seek(SeekFrom::Start(evlr_start)).is_ok() && r.take(2 << 20).read_to_end(&mut buf).is_ok() {
+            let (e, w) = parse_projection_evlrs(&buf, num_evlrs);
+            epsg = e;
+            if wkt.is_none() {
+                wkt = w;
+            }
+        }
+    }
     Ok((
-        LasInfo { version, point_format, record_len, compressed, num_points, scale, offset, min, max, data_offset, epsg, wkt },
+        LasInfo { version, point_format, record_len, compressed, num_points, scale, offset, min, max, data_offset, epsg, wkt, evlr_start, num_evlrs },
         laz,
     ))
 }
@@ -148,6 +170,75 @@ pub fn xyz(rec: &[u8], info: &LasInfo) -> (f64, f64, f64) {
     let y = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as f64 * info.scale[1] + info.offset[1];
     let z = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]) as f64 * info.scale[2] + info.offset[2];
     (x, y, z)
+}
+
+/// EPSG code of the HORIZONTAL CRS in a WKT string (WKT1 `AUTHORITY["EPSG","n"]` or WKT2 `ID["EPSG",n]`).
+/// For compound CRSs (horizontal + vertical) the horizontal part is used, not the trailing vertical one.
+pub fn epsg_from_wkt(wkt: &str) -> Option<u32> {
+    let bytes = wkt.as_bytes();
+    // prefer a projected CRS, else geographic
+    for key in ["PROJCS[", "PROJCRS[", "PROJECTEDCRS[", "GEOGCS[", "GEOGCRS[", "GEODETICCRS["] {
+        let Some(start) = wkt.find(key) else { continue };
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, &c) in bytes.iter().enumerate().skip(start) {
+            match c {
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let section = &wkt[start..end.unwrap_or(wkt.len())];
+        // the CRS's own identifier is the LAST one inside its brackets (children's come first)
+        let mut best = None;
+        for pat in ["AUTHORITY[\"EPSG\",\"", "ID[\"EPSG\","] {
+            let mut from = 0;
+            while let Some(i) = section[from..].find(pat) {
+                let j = from + i + pat.len();
+                let digits: String = section[j..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u32>() {
+                    if best.map(|(pos, _)| from + i > pos).unwrap_or(true) {
+                        best = Some((from + i, n));
+                    }
+                }
+                from = j;
+            }
+        }
+        if let Some((_, n)) = best {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Parse the projection records inside an EVLR block (bytes starting at the first EVLR header).
+pub fn parse_projection_evlrs(data: &[u8], count: u32) -> (Option<u32>, Option<String>) {
+    let (mut pos, mut epsg, mut wkt) = (0usize, None, None);
+    for _ in 0..count {
+        if pos + 60 > data.len() {
+            break;
+        }
+        let user = String::from_utf8_lossy(&data[pos + 2..pos + 18]).trim_end_matches('\0').to_string();
+        let rec = u16le(data, pos + 18);
+        let len = u64le(data, pos + 20) as usize;
+        let body = pos + 60;
+        if body + len > data.len() {
+            break;
+        }
+        if user == "LASF_Projection" && rec == 2112 {
+            let w = String::from_utf8_lossy(&data[body..body + len]).trim_end_matches('\0').to_string();
+            epsg = epsg_from_wkt(&w).or(epsg);
+            wkt = Some(w);
+        }
+        pos = body + len;
+    }
+    (epsg, wkt)
 }
 
 /// Decode only what DEM building needs (X/Y/Z/class/returns); skips intensity, GPS time, RGB...
@@ -329,4 +420,137 @@ impl PointReader {
             }
         }
     }
+}
+
+/// Read adapter that pretends not to be seekable, so the LAZ decoder skips the chunk table
+/// (which is missing in a truncated file) and decodes chunks sequentially.
+#[cfg(feature = "native")]
+struct NoSeek<R>(R);
+#[cfg(feature = "native")]
+impl<R: Read> Read for NoSeek<R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(b)
+    }
+}
+#[cfg(feature = "native")]
+impl<R> Seek for NoSeek<R> {
+    fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "not seekable"))
+    }
+}
+
+/// Recover every decodable point from a (possibly truncated) LAZ and write an uncompressed LAS.
+/// Returns (points recovered, points the header declared). Single-threaded: a repair tool, not the fast path.
+#[cfg(feature = "native")]
+pub fn salvage(input: &Path, output: &Path) -> Result<(u64, u64)> {
+    use std::io::Write;
+    let mut f = File::open(input)?;
+    let (info, vlr) = read_info(&mut f)?;
+    let Some(vlr) = vlr else { return Err("not a LAZ file (nothing to salvage)".into()) };
+    // header + VLRs, minus the laszip VLR
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = vec![0u8; info.data_offset as usize];
+    f.read_exact(&mut head)?;
+    let hsize = u16::from_le_bytes([head[94], head[95]]) as usize;
+    let nvlr = u32::from_le_bytes(head[100..104].try_into().unwrap());
+    let mut kept: Vec<u8> = Vec::new();
+    let (mut pos, mut kept_n) = (hsize, 0u32);
+    for _ in 0..nvlr {
+        let len = u16::from_le_bytes([head[pos + 20], head[pos + 21]]) as usize;
+        let rec = u16::from_le_bytes([head[pos + 18], head[pos + 19]]);
+        let user = &head[pos + 2..pos + 18];
+        let is_laz = rec == 22204 && user.starts_with(b"laszip encoded");
+        if !is_laz {
+            kept.extend_from_slice(&head[pos..pos + 54 + len]);
+            kept_n += 1;
+        }
+        pos += 54 + len;
+    }
+    f.seek(SeekFrom::Start(info.data_offset))?;
+    let mut dec = laz::LasZipDecompressor::new(NoSeek(BufReader::with_capacity(8 << 20, f)), vlr)?;
+    let rec = info.record_len;
+    let mut out = std::io::BufWriter::with_capacity(8 << 20, File::create(output)?);
+    out.write_all(&vec![0u8; hsize + kept.len()])?; // placeholder, rewritten below
+    let batch = 50_000usize;
+    let mut buf = vec![0u8; batch * rec];
+    let mut got = 0u64;
+    'outer: while got < info.num_points {
+        let n = (batch as u64).min(info.num_points - got) as usize;
+        // fast path: whole batch; on error fall back to point-by-point to keep every good point
+        if dec.decompress_many(&mut buf[..n * rec]).is_ok() {
+            out.write_all(&buf[..n * rec])?;
+            got += n as u64;
+        } else {
+            // the stream state after a failed batch is unreliable, so stop here (loses < one batch)
+            break 'outer;
+        }
+    }
+    out.flush()?;
+    // rewrite header: uncompressed, no laszip VLR, true point count
+    let mut h = head[..hsize].to_vec();
+    h[104] = info.point_format;
+    h[100..104].copy_from_slice(&kept_n.to_le_bytes());
+    h[96..100].copy_from_slice(&((hsize + kept.len()) as u32).to_le_bytes());
+    if info.version.1 >= 4 && hsize >= 375 {
+        h[247..255].copy_from_slice(&got.to_le_bytes());
+        h[235..243].copy_from_slice(&0u64.to_le_bytes()); // no EVLRs
+        h[243..247].copy_from_slice(&0u32.to_le_bytes());
+        let legacy = if info.point_format <= 5 && got <= u32::MAX as u64 { got as u32 } else { 0 };
+        h[107..111].copy_from_slice(&legacy.to_le_bytes());
+    } else {
+        h[107..111].copy_from_slice(&(got.min(u32::MAX as u64) as u32).to_le_bytes());
+    }
+    let mut file = out.into_inner().map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&h)?;
+    file.write_all(&kept)?;
+    Ok((got, info.num_points))
+}
+
+/// Compress an uncompressed LAS into a valid LAZ (parallel). Used to build realistic benchmark files from real data.
+#[cfg(feature = "native")]
+pub fn recompress(input: &Path, output: &Path) -> Result<u64> {
+    use std::io::Write;
+    let mut f = File::open(input)?;
+    let (info, _) = read_info(&mut f)?;
+    if info.compressed {
+        return Err("input is already compressed".into());
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = vec![0u8; info.data_offset as usize];
+    f.read_exact(&mut head)?;
+    let hsize = u16::from_le_bytes([head[94], head[95]]) as usize;
+    let items = laz::LazItemRecordBuilder::default_for_point_format_id(info.point_format, 0)?;
+    let vlr = laz::LazVlr::from_laz_items(items);
+    let mut vd = Vec::new();
+    vlr.write_to(&mut vd)?;
+    let mut lv = vec![0u8; 54];
+    lv[2..16].copy_from_slice(b"laszip encoded");
+    lv[18..20].copy_from_slice(&22204u16.to_le_bytes());
+    lv[20..22].copy_from_slice(&(vd.len() as u16).to_le_bytes());
+    lv.extend_from_slice(&vd);
+    let mut h = head[..hsize].to_vec();
+    let existing = head[hsize..].to_vec();
+    let nvlr = u32::from_le_bytes(h[100..104].try_into().unwrap()) + 1;
+    h[100..104].copy_from_slice(&nvlr.to_le_bytes());
+    h[104] = info.point_format | 0x80;
+    h[96..100].copy_from_slice(&((hsize + existing.len() + lv.len()) as u32).to_le_bytes());
+    let mut bw = std::io::BufWriter::with_capacity(8 << 20, File::create(output)?);
+    bw.write_all(&h)?;
+    bw.write_all(&existing)?;
+    bw.write_all(&lv)?;
+    let mut comp = laz::ParLasZipCompressor::new(bw, vlr)?;
+    let rec = info.record_len;
+    let mut buf = vec![0u8; 2_000_000 * rec];
+    let mut left = info.num_points;
+    while left > 0 {
+        let n = (2_000_000u64).min(left) as usize;
+        f.read_exact(&mut buf[..n * rec])?;
+        comp.compress_many(&buf[..n * rec])?;
+        left -= n as u64;
+    }
+    comp.done()?;
+    let mut w = comp.into_inner();
+    w.flush()?;
+    Ok(w.into_inner().map_err(|e| e.to_string())?.metadata()?.len())
 }

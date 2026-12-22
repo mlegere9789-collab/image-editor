@@ -201,3 +201,31 @@ fn auto_res_respects_cell_budget_including_border_cells() {
     let cells = (4000.0 / r + 1.0) * (4000.0 / r + 1.0);
     assert!(cells <= 16_000_000.0);
 }
+
+#[test]
+fn epsg_is_read_from_wkt_horizontal_part_not_the_vertical_one() {
+    use lidar_engine::las::epsg_from_wkt;
+    // USGS-style compound CRS: NAD83(2011) / UTM 19N (EPSG:6348) + NAVD88 height (EPSG:5703)
+    let compd = r#"COMPD_CS["NAD83(2011) / UTM zone 19N + NAVD88 height",PROJCS["NAD83(2011) / UTM zone 19N",GEOGCS["NAD83(2011)",DATUM["NAD83_National_Spatial_Reference_System_2011",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","1116"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","6318"]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","6348"]],VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005,AUTHORITY["EPSG","5103"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","5703"]]]"#;
+    assert_eq!(epsg_from_wkt(compd), Some(6348));
+    let wkt2 = r#"PROJCRS["WGS 84 / UTM zone 33N",BASEGEOGCRS["WGS 84",ID["EPSG",4326]],CONVERSION["UTM zone 33N",ID["EPSG",16033]],CS[Cartesian,2],ID["EPSG",32633]]"#;
+    assert_eq!(epsg_from_wkt(wkt2), Some(32633));
+    assert_eq!(epsg_from_wkt(r#"GEOGCS["WGS 84",AUTHORITY["EPSG","4326"]]"#), Some(4326));
+    assert_eq!(epsg_from_wkt("LOCAL_CS[\"site grid\"]"), None);
+}
+
+#[test]
+fn evlr_projection_record_is_parsed() {
+    use lidar_engine::las::parse_projection_evlrs;
+    let wkt = br#"PROJCS["x",AUTHORITY["EPSG","26919"]]"#;
+    let mut e = vec![0u8; 60];
+    e[2..17].copy_from_slice(b"LASF_Projection");
+    e[18..20].copy_from_slice(&2112u16.to_le_bytes());
+    e[20..28].copy_from_slice(&(wkt.len() as u64).to_le_bytes());
+    e.extend_from_slice(wkt);
+    let (epsg, w) = parse_projection_evlrs(&e, 1);
+    assert_eq!(epsg, Some(26919));
+    assert!(w.unwrap().starts_with("PROJCS"));
+    // truncated record must not panic
+    assert_eq!(parse_projection_evlrs(&e[..e.len() - 5], 1).0, None);
+}

@@ -69,7 +69,7 @@ impl Config {
     pub fn new(data_dir: PathBuf, accounts_path: PathBuf, static_dir: PathBuf, engine_bin: PathBuf) -> Self {
         Config {
             addr: "127.0.0.1:8080".into(), data_dir, accounts_path, static_dir, engine_bin,
-            trust_proxy: false, http_threads: 16, workers: 1,
+            trust_proxy: false, http_threads: 64, workers: 1,
             job_timeout: Duration::from_secs(2 * 3600), job_mem_bytes: 24 << 30,
             session_ttl: Duration::from_secs(12 * 3600), max_chunk: 16 << 20,
             total_storage_budget: 200 << 30, lockout_after: 5, lockout_for: Duration::from_secs(900),
@@ -115,6 +115,7 @@ impl JobState {
 }
 #[derive(Clone)]
 struct JobParams {
+    zfactor: Option<f32>,
     layers: Vec<String>,
     detail: String,
     contours: bool,
@@ -305,7 +306,7 @@ fn authenticate(sh: &Shared, req: &Request) -> std::result::Result<AuthUser, Api
         .and_then(|h| h.value.as_str().strip_prefix("Bearer ").map(|s| s.trim().to_string()))
         .ok_or_else(|| err(401, "login required"))?;
     let user = {
-        let mut s = sh.sessions.lock().unwrap();
+        let mut s = sh.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match s.get(&tok) {
             Some(x) if x.expires > Instant::now() => x.user.clone(),
             Some(_) => {
@@ -315,12 +316,12 @@ fn authenticate(sh: &Shared, req: &Request) -> std::result::Result<AuthUser, Api
             None => return Err(err(401, "login required")),
         }
     };
-    let acc = sh.accounts.read().unwrap();
+    let acc = sh.accounts.read().unwrap_or_else(|e| e.into_inner());
     match acc.find(&user) {
         Some(a) if !a.disabled => Ok(AuthUser { name: a.username.clone(), role: a.role, limits: a.role.limits() }),
         _ => {
             drop(acc);
-            sh.sessions.lock().unwrap().retain(|_, s| s.user != user);
+            sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.user != user);
             Err(err(401, "account disabled"))
         }
     }
@@ -338,7 +339,7 @@ fn login(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
     let (k_user, k_ip) = (format!("{ip}|{u}"), format!("{ip}|*"));
     let now = Instant::now();
     {
-        let f = sh.fails.lock().unwrap();
+        let f = sh.fails.lock().unwrap_or_else(|e| e.into_inner());
         for k in [&k_user, &k_ip] {
             if let Some(x) = f.get(k) {
                 if let Some(t) = x.locked_until {
@@ -349,12 +350,12 @@ fn login(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
             }
         }
     }
-    let good = { sh.accounts.read().unwrap().authenticate(&u, &p).map(|a| (a.username.clone(), a.role)) };
+    let good = { sh.accounts.read().unwrap_or_else(|e| e.into_inner()).authenticate(&u, &p).map(|a| (a.username.clone(), a.role)) };
     match good {
         Some((name, role)) => {
-            sh.fails.lock().unwrap().remove(&k_user);
+            sh.fails.lock().unwrap_or_else(|e| e.into_inner()).remove(&k_user);
             let token = rand_hex(32);
-            let mut s = sh.sessions.lock().unwrap();
+            let mut s = sh.sessions.lock().unwrap_or_else(|e| e.into_inner());
             s.retain(|_, x| x.expires > now);
             // keep at most 5 live sessions per user (oldest evicted)
             let mut mine: Vec<(String, Instant)> = s.iter().filter(|(_, x)| x.user == name).map(|(t, x)| (t.clone(), x.expires)).collect();
@@ -367,7 +368,7 @@ fn login(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
             ok(json!({"token": token, "username": name, "role": role_name(role), "limits": limits_json(&l)}))
         }
         None => {
-            let mut f = sh.fails.lock().unwrap();
+            let mut f = sh.fails.lock().unwrap_or_else(|e| e.into_inner());
             for (k, threshold) in [(&k_user, sh.cfg.lockout_after), (&k_ip, sh.cfg.lockout_after * 4)] {
                 let e = f.entry(k.clone()).or_insert(Fail { count: 0, first: now, locked_until: None });
                 if now.duration_since(e.first) > Duration::from_secs(900) {
@@ -388,7 +389,7 @@ fn login(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
 // ---------------------------------------------------------------------------- uploads
 
 fn month_jobs(sh: &Shared, user: &str) -> u32 {
-    *sh.usage.lock().unwrap().get(&format!("{user}|{}", month_key(now_unix()))).unwrap_or(&0)
+    *sh.usage.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{user}|{}", month_key(now_unix()))).unwrap_or(&0)
 }
 
 fn upload_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
@@ -409,7 +410,7 @@ fn upload_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
     if size > cap {
         return Err(err(413, format!("file too large for your plan: limit is {:.1} GB, file is {:.1} GB", cap as f64 / 1e9, size as f64 / 1e9)));
     }
-    let mut up = sh.uploads.lock().unwrap();
+    let mut up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
     let mine: Vec<&Upload> = up.values().filter(|x| x.owner == u.name && !x.used).collect();
     if mine.len() >= 3 {
         return Err(err(429, "too many unfinished uploads; finish or wait for expiry"));
@@ -430,7 +431,7 @@ fn upload_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
 }
 
 fn upload_status(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
-    let up = sh.uploads.lock().unwrap();
+    let up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
     match up.get(id) {
         Some(x) if x.owner == u.name => ok(json!({"id": id, "size": x.size, "received": x.received, "complete": x.complete})),
         _ => Err(err(404, "no such upload")),
@@ -444,7 +445,7 @@ fn upload_chunk(sh: &Shared, u: &AuthUser, id: &str, q: &str, req: &mut Request)
         return Err(err(413, format!("chunk must be 1..{} bytes", sh.cfg.max_chunk)));
     }
     let (path, before) = {
-        let mut up = sh.uploads.lock().unwrap();
+        let mut up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
         let x = match up.get_mut(id) {
             Some(x) if x.owner == u.name => x,
             _ => return Err(err(404, "no such upload")),
@@ -474,7 +475,7 @@ fn upload_chunk(sh: &Shared, u: &AuthUser, id: &str, q: &str, req: &mut Request)
         }
         Ok(n)
     })();
-    let mut up = sh.uploads.lock().unwrap();
+    let mut up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
     let x = up.get_mut(id).ok_or_else(|| err(404, "no such upload"))?;
     x.busy = false;
     match res {
@@ -491,7 +492,7 @@ fn upload_chunk(sh: &Shared, u: &AuthUser, id: &str, q: &str, req: &mut Request)
 
 fn upload_complete(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
     let path = {
-        let mut up = sh.uploads.lock().unwrap();
+        let mut up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
         let x = match up.get_mut(id) {
             Some(x) if x.owner == u.name => x,
             _ => return Err(err(404, "no such upload")),
@@ -531,11 +532,11 @@ fn upload_complete(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
     })();
     match verdict {
         Ok(v) => {
-            sh.uploads.lock().unwrap().get_mut(id).map(|x| x.complete = true);
+            sh.uploads.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id).map(|x| x.complete = true);
             ok(json!({"id": id, "info": v}))
         }
         Err(e) => {
-            if let Some(x) = sh.uploads.lock().unwrap().remove(id) {
+            if let Some(x) = sh.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
                 let _ = std::fs::remove_dir_all(x.dir);
             }
             Err(err(422, e))
@@ -575,18 +576,23 @@ fn job_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
         Some(_) => return Err(err(400, "res must be 0.05..1000 m")),
         None => None,
     };
+    let zfactor = match b["zfactor"].as_f64() {
+        Some(v) if (0.5..=10.0).contains(&v) => Some(v as f32),
+        Some(_) => return Err(err(400, "zfactor (vertical exaggeration) must be 0.5..10")),
+        None => None,
+    };
     let preview = b["preview"].as_u64().unwrap_or(1).clamp(1, 50) as usize;
     let contours = b["contours"].as_bool().unwrap_or(false);
 
     // concurrency + quota are checked and charged under one lock so they can't be raced
-    let mut jobs = sh.jobs.lock().unwrap();
+    let mut jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let active = jobs.values().filter(|j| j.owner == u.name && matches!(j.state, JobState::Queued | JobState::Running)).count() as u32;
     if active >= u.limits.max_concurrent_jobs + 2 {
         return Err(err(429, "you have too many jobs queued or running; wait for one to finish"));
     }
     let mk = month_key(now_unix());
     {
-        let mut usage = sh.usage.lock().unwrap();
+        let mut usage = sh.usage.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("{}|{mk}", u.name);
         let used = *usage.get(&key).unwrap_or(&0);
         if let Some(cap) = u.limits.jobs_per_month {
@@ -595,7 +601,7 @@ fn job_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
             }
         }
         // validate the upload only after the cheap checks, then charge
-        let mut up = sh.uploads.lock().unwrap();
+        let mut up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
         let x = match up.get_mut(uid) {
             Some(x) if x.owner == u.name => x,
             _ => return Err(err(404, "no such upload")),
@@ -615,13 +621,13 @@ fn job_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
     let big = matches!(u.role, Role::Tester | Role::Admin | Role::Pro);
     jobs.insert(id.clone(), Job {
         owner: u.name.clone(), upload: uid.to_string(), dir,
-        params: JobParams { layers, detail, contours, interval, preview, res },
+        params: JobParams { zfactor, layers, detail, contours, interval, preview, res },
         state: JobState::Queued, created: Instant::now(), created_unix: now_unix(), finished: None, expires: None,
         outputs: vec![], error: None, stage: "queued".into(), pid: None, priority: priority(u.role), month_key: mk,
         max_pixels: u.limits.max_output_pixels, max_cells: if big { 64_000_000 } else { 16_000_000 },
     });
     drop(jobs);
-    sh.queue.lock().unwrap().push(id.clone());
+    sh.queue.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
     sh.cv.notify_one();
     Ok(json_resp(202, json!({"id": id, "state": "queued"})))
 }
@@ -644,7 +650,7 @@ fn job_get<'a>(jobs: &'a HashMap<String, Job>, u: &AuthUser, id: &str) -> std::r
 }
 
 fn job_cancel(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
-    let mut jobs = sh.jobs.lock().unwrap();
+    let mut jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let j = match jobs.get_mut(id) {
         Some(j) if j.owner == u.name => j,
         _ => return Err(err(404, "no such job")),
@@ -654,13 +660,13 @@ fn job_cancel(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
             j.state = JobState::Cancelled;
             j.stage = "cancelled".into();
             let key = format!("{}|{}", j.owner, j.month_key);
-            let mut us = sh.usage.lock().unwrap();
+            let mut us = sh.usage.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = us.get_mut(&key) {
                 *c = c.saturating_sub(1);
             }
             save_usage(sh, &us);
             drop(us);
-            sh.queue.lock().unwrap().retain(|q| q != id);
+            sh.queue.lock().unwrap_or_else(|e| e.into_inner()).retain(|q| q != id);
         }
         JobState::Running => {
             if let Some(pid) = j.pid {
@@ -674,7 +680,7 @@ fn job_cancel(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
 }
 
 fn job_links(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
-    let jobs = sh.jobs.lock().unwrap();
+    let jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let j = job_get(&jobs, u, id)?;
     let exp = now_unix() + 900;
     let links: Vec<Value> = j.outputs.iter().map(|f| json!({"file": f, "url": format!("/dl/{id}/{f}?exp={exp}&sig={}", sign(sh, id, f, exp))})).collect();
@@ -688,7 +694,7 @@ fn download(sh: &Shared, id: &str, file: &str, q: &str) -> ApiResult {
         return Err(err(403, "link expired or invalid"));
     }
     let path = {
-        let jobs = sh.jobs.lock().unwrap();
+        let jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
         match jobs.get(id) {
             Some(j) if j.state == JobState::Done && j.outputs.iter().any(|o| o == file) => j.dir.join(file),
             _ => return Err(err(404, "not found")),
@@ -707,13 +713,13 @@ fn download(sh: &Shared, id: &str, file: &str, q: &str) -> ApiResult {
 // ---------------------------------------------------------------------------- worker
 
 fn pick_job(sh: &Shared) -> Option<String> {
-    let mut q = sh.queue.lock().unwrap();
+    let mut q = sh.queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if sh.stop.load(Ordering::SeqCst) {
             return None;
         }
         if !q.is_empty() {
-            let jobs = sh.jobs.lock().unwrap();
+            let jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let best = (0..q.len()).max_by_key(|&i| {
                 let j = &jobs[&q[i]];
                 (j.priority, std::cmp::Reverse(j.created))
@@ -723,7 +729,7 @@ fn pick_job(sh: &Shared) -> Option<String> {
                 return Some(q.remove(i));
             }
         }
-        q = sh.cv.wait_timeout(q, Duration::from_millis(500)).unwrap().0;
+        q = sh.cv.wait_timeout(q, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -735,7 +741,7 @@ fn worker_loop(sh: Arc<Shared>) {
 
 fn run_job(sh: &Arc<Shared>, id: &str) {
     let (params, dir, upload_id, max_pixels, max_cells, owner, month) = {
-        let mut jobs = sh.jobs.lock().unwrap();
+        let mut jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(j) = jobs.get_mut(id) else { return };
         if j.state != JobState::Queued {
             return;
@@ -745,7 +751,7 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
         (j.params.clone(), j.dir.clone(), j.upload.clone(), j.max_pixels, j.max_cells, j.owner.clone(), j.month_key.clone())
     };
     let (input, up_dir) = {
-        let up = sh.uploads.lock().unwrap();
+        let up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
         match up.get(&upload_id) {
             Some(x) => (x.dir.join(format!("input.{}", x.ext)), x.dir.clone()),
             None => {
@@ -762,6 +768,9 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
     }
     if let Some(i) = params.interval {
         cmd.arg("--interval").arg(i.to_string());
+    }
+    if let Some(z) = params.zfactor {
+        cmd.arg("--zfactor").arg(z.to_string());
     }
     if let Some(r) = params.res {
         cmd.arg("--res").arg(r.to_string());
@@ -794,7 +803,7 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
             return;
         }
     };
-    if let Some(j) = sh.jobs.lock().unwrap().get_mut(id) {
+    if let Some(j) = sh.jobs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
         j.pid = Some(child.id());
     }
     let tail = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -806,10 +815,10 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
                 if line.is_empty() {
                     continue;
                 }
-                if let Some(j) = sh2.jobs.lock().unwrap().get_mut(&id2) {
+                if let Some(j) = sh2.jobs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id2) {
                     j.stage = line.chars().take(120).collect();
                 }
-                let mut t = tail2.lock().unwrap();
+                let mut t = tail2.lock().unwrap_or_else(|e| e.into_inner());
                 t.push(line);
                 if t.len() > 40 {
                     t.remove(0);
@@ -824,7 +833,7 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
             Ok(None) => {}
             Err(_) => break None,
         }
-        let cancelled = sh.jobs.lock().unwrap().get(id).map(|j| j.state == JobState::Cancelled).unwrap_or(true);
+        let cancelled = sh.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(id).map(|j| j.state == JobState::Cancelled).unwrap_or(true);
         if cancelled || started.elapsed() > sh.cfg.job_timeout || sh.stop.load(Ordering::SeqCst) {
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.wait();
@@ -844,7 +853,7 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
     if let Some(r) = reader {
         let _ = r.join();
     }
-    let lines = tail.lock().unwrap().clone();
+    let lines = tail.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let _ = std::fs::write(dir.join("log.txt"), lines.join("\n"));
     let mut outputs: Vec<String> = std::fs::read_dir(&dir)
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".png") || n.ends_with(".pgw")).collect())
@@ -859,18 +868,18 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
     }
     if !sh.cfg.keep_inputs {
         let _ = std::fs::remove_dir_all(&up_dir);
-        sh.uploads.lock().unwrap().remove(&upload_id);
+        sh.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(&upload_id);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_job(sh: &Shared, id: &str, state: JobState, error: Option<String>, outputs: Vec<String>, owner: &str, month: &str, refund: bool) {
     let retention = {
-        let acc = sh.accounts.read().unwrap();
+        let acc = sh.accounts.read().unwrap_or_else(|e| e.into_inner());
         acc.find(owner).map(|a| a.role.limits().retention_hours).unwrap_or(24)
     };
     {
-        let mut jobs = sh.jobs.lock().unwrap();
+        let mut jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(j) = jobs.get_mut(id) {
             j.state = state;
             j.error = error;
@@ -883,7 +892,7 @@ fn finish_job(sh: &Shared, id: &str, state: JobState, error: Option<String>, out
     }
     // failed / cancelled jobs don't cost the user a quota unit
     if refund {
-        let mut us = sh.usage.lock().unwrap();
+        let mut us = sh.usage.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = us.get_mut(&format!("{owner}|{month}")) {
             *c = c.saturating_sub(1);
         }
@@ -900,18 +909,18 @@ fn cleanup_loop(sh: Arc<Shared>) {
         }
         last = Instant::now();
         let now = Instant::now();
-        sh.sessions.lock().unwrap().retain(|_, s| s.expires > now);
-        sh.fails.lock().unwrap().retain(|_, f| f.locked_until.map(|t| t > now).unwrap_or(now.duration_since(f.first) < Duration::from_secs(900)));
+        sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.expires > now);
+        sh.fails.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, f| f.locked_until.map(|t| t > now).unwrap_or(now.duration_since(f.first) < Duration::from_secs(900)));
         {
-            let mut acc = sh.accounts.write().unwrap();
+            let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
             if acc.purge_unverified(48 * 3600) > 0 {
                 let _ = acc.save(&sh.cfg.accounts_path);
             }
         }
-        sh.buckets.lock().unwrap().retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(7200));
+        sh.buckets.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(7200));
         let mut dead = Vec::new();
         {
-            let mut jobs = sh.jobs.lock().unwrap();
+            let mut jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
             jobs.retain(|_, j| {
                 let gone = j.expires.map(|e| e <= now).unwrap_or(false);
                 if gone {
@@ -921,7 +930,7 @@ fn cleanup_loop(sh: Arc<Shared>) {
             });
         }
         {
-            let mut up = sh.uploads.lock().unwrap();
+            let mut up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
             up.retain(|_, x| {
                 let gone = !x.busy && now.duration_since(x.created) > sh.cfg.upload_ttl;
                 if gone {
@@ -940,7 +949,7 @@ fn cleanup_loop(sh: Arc<Shared>) {
 
 fn admin_users(sh: &Shared, u: &AuthUser) -> ApiResult {
     require_admin(u)?;
-    let acc = sh.accounts.read().unwrap();
+    let acc = sh.accounts.read().unwrap_or_else(|e| e.into_inner());
     let list: Vec<Value> = acc.accounts.iter().map(|a| json!({"username": a.username, "role": role_name(a.role), "disabled": a.disabled, "jobs_this_month": month_jobs(sh, &a.username)})).collect();
     ok(json!({"users": list}))
 }
@@ -954,7 +963,7 @@ fn admin_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
         "pro" => Role::Pro,
         _ => return Err(err(400, "role must be user, pro or tester (admins are created from the command line)")),
     };
-    let mut acc = sh.accounts.write().unwrap();
+    let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = acc.find(name) {
         if e.role == Role::Admin {
             return Err(err(403, "cannot modify an admin through the API"));
@@ -963,7 +972,7 @@ fn admin_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
     let pw = acc.set_generated(name, role).map_err(|e| err(400, e.to_string()))?;
     acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save accounts"))?;
     drop(acc);
-    sh.sessions.lock().unwrap().retain(|_, s| s.user != name.to_ascii_lowercase());
+    sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.user != name.to_ascii_lowercase());
     Ok(json_resp(201, json!({"username": name.to_ascii_lowercase(), "role": role_name(role), "password": pw, "note": "shown once"})))
 }
 fn admin_toggle(sh: &Shared, u: &AuthUser, who: &str, disable: bool) -> ApiResult {
@@ -971,22 +980,22 @@ fn admin_toggle(sh: &Shared, u: &AuthUser, who: &str, disable: bool) -> ApiResul
     if disable && who.eq_ignore_ascii_case(&u.name) {
         return Err(err(400, "you cannot disable your own account"));
     }
-    let mut acc = sh.accounts.write().unwrap();
+    let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
     acc.find_mut(who).ok_or_else(|| err(404, "no such user"))?.disabled = disable;
     acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save accounts"))?;
     drop(acc);
     if disable {
-        sh.sessions.lock().unwrap().retain(|_, s| !s.user.eq_ignore_ascii_case(who));
+        sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| !s.user.eq_ignore_ascii_case(who));
     }
     ok(json!({"username": who.to_ascii_lowercase(), "disabled": disable}))
 }
 fn admin_stats(sh: &Shared, u: &AuthUser) -> ApiResult {
     require_admin(u)?;
-    let jobs = sh.jobs.lock().unwrap();
+    let jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let count = |s: JobState| jobs.values().filter(|j| j.state == s).count();
-    let up = sh.uploads.lock().unwrap();
+    let up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
     ok(json!({"queued": count(JobState::Queued), "running": count(JobState::Running), "done": count(JobState::Done), "failed": count(JobState::Failed),
-              "uploads": up.len(), "upload_bytes": up.values().map(|x| x.size).sum::<u64>(), "sessions": sh.sessions.lock().unwrap().len()}))
+              "uploads": up.len(), "upload_bytes": up.values().map(|x| x.size).sum::<u64>(), "sessions": sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).len()}))
 }
 
 // ---------------------------------------------------------------------------- sign-up, email, billing
@@ -994,7 +1003,7 @@ fn admin_stats(sh: &Shared, u: &AuthUser) -> ApiResult {
 /// Token bucket: `cap` burst, refilling `per_sec`. Err carries seconds until a token is free.
 fn rate(sh: &Shared, key: String, cap: f64, per_sec: f64) -> std::result::Result<(), ApiErr> {
     let now = Instant::now();
-    let mut b = sh.buckets.lock().unwrap();
+    let mut b = sh.buckets.lock().unwrap_or_else(|e| e.into_inner());
     if b.len() > 50_000 {
         b.retain(|_, (t, at)| *t < cap || now.duration_since(*at) < Duration::from_secs(3600)); // bound memory
     }
@@ -1063,7 +1072,7 @@ fn signup(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
         rate(sh, format!("signup_mail|{ip}"), 3.0, 3.0 / 3600.0)?;
         rate(sh, "signup_mail|*".into(), 200.0, 200.0 / 3600.0)
     };
-    let mut acc = sh.accounts.write().unwrap();
+    let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = acc.find_by_email(&email) {
         // do not reveal that the address is registered: same response, different email
         spend()?;
@@ -1099,7 +1108,7 @@ fn verify_email(sh: &Shared, q: &str, ip: &str) -> ApiResult {
     if exp < now_unix() || !ct_eq(sig.as_bytes(), verify_token(sh, user, exp).as_bytes()) {
         return Err(bad());
     }
-    let mut acc = sh.accounts.write().unwrap();
+    let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
     let a = acc.find_mut(user).ok_or_else(bad)?;
     a.verified = true;
     acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save account"))?;
@@ -1111,7 +1120,7 @@ fn billing_link(sh: &Shared, u: &AuthUser) -> ApiResult {
     if u.role != Role::User {
         return Err(err(409, "your account is already on a paid or special plan"));
     }
-    let email = sh.accounts.read().unwrap().find(&u.name).and_then(|a| a.email.clone());
+    let email = sh.accounts.read().unwrap_or_else(|e| e.into_inner()).find(&u.name).and_then(|a| a.email.clone());
     let sep = if base.contains('?') { '&' } else { '?' };
     let mut url = format!("{base}{sep}client_reference_id={}", u.name);
     if let Some(e) = email {
@@ -1150,7 +1159,7 @@ fn stripe_webhook(sh: &Shared, req: &mut Request) -> ApiResult {
     }
     let ev: Value = serde_json::from_slice(&body).map_err(|_| err(400, "invalid JSON"))?;
     let obj = &ev["data"]["object"];
-    let mut acc = sh.accounts.write().unwrap();
+    let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
     let mut changed = None;
     match ev["type"].as_str().unwrap_or("") {
         "checkout.session.completed" => {
@@ -1241,7 +1250,7 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
         (Method::Post, ["api", "logout"]) => {
             if let Some(h) = req.headers().iter().find(|h| h.field.equiv("Authorization")) {
                 let t = h.value.as_str().trim_start_matches("Bearer ").trim().to_string();
-                sh.sessions.lock().unwrap().remove(&t);
+                sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
             }
             ok(json!({"ok": true}))
         }
@@ -1262,14 +1271,14 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
         }
         (Method::Post, ["api", "jobs"]) => job_create(sh, &u, req),
         (Method::Get, ["api", "jobs"]) => {
-            let jobs = sh.jobs.lock().unwrap();
+            let jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let mut v: Vec<(&String, &Job)> = jobs.iter().filter(|(_, j)| j.owner == u.name).collect();
             v.sort_by_key(|(_, j)| std::cmp::Reverse(j.created));
             ok(json!({"jobs": v.iter().map(|(i, j)| job_json(j, i)).collect::<Vec<_>>()}))
         }
         (Method::Get, ["api", "jobs", id]) => {
             id_ok(id)?;
-            let jobs = sh.jobs.lock().unwrap();
+            let jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
             ok(job_json(job_get(&jobs, &u, id)?, id))
         }
         (Method::Delete, ["api", "jobs", id]) => {
@@ -1291,9 +1300,11 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
 
 fn handle(sh: &Arc<Shared>, mut req: Request) {
     let ip = client_ip(sh, &req);
-    let resp = match route(sh, &mut req, &ip) {
-        Ok(r) => r,
-        Err(e) => err_resp(e),
+    // a bug in one request must not take the worker thread (or, via a poisoned lock, the whole server) down with it
+    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(sh, &mut req, &ip))) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => err_resp(e),
+        Err(_) => err_resp(err(500, "internal error")),
     };
     let _ = req.respond(resp);
 }
