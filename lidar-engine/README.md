@@ -50,8 +50,15 @@ noise, so real files may decode slower or faster).
 
 ## Validation on real data (USGS 3DEP, Rutland MA, tile 19TBG252698)
 
-Real LAS 1.4 / point format 6 data, 59.7M points in the full tile, 1.5 x 1.5 km. Only the first
-~69% of the file (41.1M points) was available when this was run, recovered with `lidar salvage`.
+Real LAS 1.4 / point format 6 data, 59.7M points in the full tile, 1.5 x 1.5 km. Rows marked
+"full tile" use the complete 289 MB file; the others were first measured on the first ~69% of it
+(41.1M points, recovered with `lidar salvage`) and gave the same results.
+
+| Full tile result | |
+|---|---|
+| All 1,195 chunks decode, third-party chunk table | 59,722,301 points (= header), 0 outside bounds, 12.2 M pts/s decode on 4 cores |
+| Full pipeline, 4 cores | 59.7M points to 6 layers at 2x (9 Mpx each) + contours in 10.8 s, 582 MB peak memory |
+| Accuracy vs USGS DEM, 1.89M cells with real ground points | mean -0.8 mm, RMSE 2.4 cm, 96.1% within 5 cm, 99.2% within 10 cm, 99.94% within 25 cm |
 
 | Check | Result |
 |---|---|
