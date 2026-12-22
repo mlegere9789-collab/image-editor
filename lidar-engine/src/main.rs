@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lidar_engine::dem::{BuildOpts, GroundMode, build_from_las};
 use lidar_engine::layers::{self, Layer, RenderOpts};
 use lidar_engine::pngout::{PngQuality, write_png};
+use lidar_engine::accounts::{Role, Store};
 use lidar_engine::{Dem, Result, contour, fill, grids, synth};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -28,7 +29,29 @@ enum Detail {
 }
 
 #[derive(Subcommand)]
+enum AccountCmd {
+    /// Create `admin` (Role::Admin) and `testlogin` (Role::Tester) with freshly generated passwords
+    Init,
+    /// List accounts (never shows passwords)
+    List,
+    /// Generate a new password for an existing or new account (old one stops working)
+    Rotate { username: String, #[arg(long, default_value = "user")] role: String },
+    /// Immediately block an account (e.g. if the shared tester login leaks)
+    Disable { username: String },
+    Enable { username: String },
+    /// Check a username/password (reads the password from $LIDAR_PASSWORD)
+    Check { username: String },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Manage accounts (hashes only are stored; plaintext is shown once)
+    Accounts {
+        #[arg(long, env = "LIDAR_ACCOUNTS", default_value = "data/accounts.json")]
+        store: PathBuf,
+        #[command(subcommand)]
+        cmd: AccountCmd,
+    },
     /// Generate a synthetic LAZ for benchmarking
     Gen {
         #[arg(long)]
@@ -132,6 +155,62 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Gen { out, points, size_m, no_compress, format } => {
             synth::generate(&out, points, size_m, !no_compress, format)?;
+        }
+        Cmd::Accounts { store, cmd } => {
+            let mut st = if store.exists() { Store::load(&store)? } else { Store::default() };
+            let banner = |u: &str, r: &str, pw: &str| {
+                println!("  username: {u}\n  password: {pw}\n  role:     {r}\n  (shown once; only an Argon2id hash is stored)\n");
+            };
+            match cmd {
+                AccountCmd::Init => {
+                    if store.exists() && !st.accounts.is_empty() {
+                        return Err("store already exists; use `rotate` to change a password".into());
+                    }
+                    let a = st.set_generated("admin", Role::Admin)?;
+                    let t = st.set_generated("testlogin", Role::Tester)?;
+                    st.save(&store)?;
+                    println!("Created {}\n", store.display());
+                    banner("admin", "admin (full access)", &a);
+                    banner("testlogin", "tester (no quotas, no payment, NO admin rights)", &t);
+                }
+                AccountCmd::List => {
+                    for a in &st.accounts {
+                        println!("{:<12} {:?} {}", a.username, a.role, if a.disabled { "DISABLED" } else { "active" });
+                    }
+                }
+                AccountCmd::Rotate { username, role } => {
+                    let existing = st.find(&username).map(|a| a.role);
+                    let role = match (existing, role.as_str()) {
+                        (Some(r), _) => r,
+                        (None, "admin") => Role::Admin,
+                        (None, "tester") => Role::Tester,
+                        _ => Role::User,
+                    };
+                    let pw = st.set_generated(&username, role)?;
+                    st.save(&store)?;
+                    banner(&username.to_lowercase(), &format!("{role:?}").to_lowercase(), &pw);
+                }
+                AccountCmd::Disable { username } => {
+                    st.find_mut(&username).ok_or("no such account")?.disabled = true;
+                    st.save(&store)?;
+                    println!("{} disabled: it can no longer log in", username.to_lowercase());
+                }
+                AccountCmd::Enable { username } => {
+                    st.find_mut(&username).ok_or("no such account")?.disabled = false;
+                    st.save(&store)?;
+                    println!("{} enabled", username.to_lowercase());
+                }
+                AccountCmd::Check { username } => {
+                    let pw = std::env::var("LIDAR_PASSWORD").unwrap_or_default();
+                    match st.authenticate(&username, &pw) {
+                        Some(a) => println!("OK: {} ({:?}), limits: {:?}", a.username, a.role, a.role.limits()),
+                        None => {
+                            println!("DENIED");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
         }
         Cmd::BenchDecode { input } => {
             let mut r = lidar_engine::las::PointReader::open(&input, !std::env::var("FULL_DECODE").is_ok())?;

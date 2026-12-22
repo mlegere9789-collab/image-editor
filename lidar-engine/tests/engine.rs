@@ -131,3 +131,64 @@ fn every_layer_renders_without_panicking_and_has_right_size() {
     let up = layers::upsample(&d, 3);
     assert_eq!((up.w, up.h), (120, 90));
 }
+
+// ---- accounts -------------------------------------------------------------------------
+
+use lidar_engine::accounts::{self, HARD_MAX_INPUT_BYTES, Role, Store};
+
+#[test]
+fn generated_passwords_are_long_unbiased_and_unique() {
+    let a = accounts::random_password(28).unwrap();
+    let b = accounts::random_password(28).unwrap();
+    assert_eq!(a.len(), 28);
+    assert_ne!(a, b);
+    assert!(a.chars().all(|c| c.is_ascii_alphanumeric() && !"0O1lI".contains(c)));
+}
+
+#[test]
+fn authenticate_accepts_right_password_rejects_wrong_unknown_and_disabled() {
+    let mut st = Store::default();
+    let pw = st.set_generated("TestLogin", Role::Tester).unwrap();
+    // stored as an Argon2id PHC string, never plaintext
+    assert!(st.accounts[0].password_hash.starts_with("$argon2id$"));
+    assert!(!st.accounts[0].password_hash.contains(&pw));
+    assert!(st.authenticate("testlogin", &pw).is_some());
+    assert!(st.authenticate("  TESTLOGIN ", &pw).is_some(), "usernames are case-insensitive");
+    assert!(st.authenticate("testlogin", "wrong").is_none());
+    assert!(st.authenticate("nobody", &pw).is_none());
+    st.find_mut("testlogin").unwrap().disabled = true;
+    assert!(st.authenticate("testlogin", &pw).is_none(), "disabled accounts cannot log in");
+}
+
+#[test]
+fn rotate_invalidates_the_old_password() {
+    let mut st = Store::default();
+    let old = st.set_generated("testlogin", Role::Tester).unwrap();
+    let new = st.set_generated("testlogin", Role::Tester).unwrap();
+    assert_eq!(st.accounts.len(), 1);
+    assert!(st.authenticate("testlogin", &old).is_none());
+    assert!(st.authenticate("testlogin", &new).is_some());
+}
+
+#[test]
+fn tester_has_no_quota_but_no_admin_rights_and_keeps_hard_caps() {
+    let (u, t, a) = (Role::User.limits(), Role::Tester.limits(), Role::Admin.limits());
+    assert!(u.jobs_per_month.is_some() && u.max_input_bytes < HARD_MAX_INPUT_BYTES);
+    assert!(t.jobs_per_month.is_none(), "tester bypasses the free-tier job quota");
+    assert!(!t.can_administer && a.can_administer);
+    assert!(t.max_input_bytes <= HARD_MAX_INPUT_BYTES && a.max_input_bytes <= HARD_MAX_INPUT_BYTES);
+}
+
+#[test]
+fn store_roundtrips_and_rejects_bad_usernames() {
+    let p = std::env::temp_dir().join(format!("acct_{}.json", std::process::id()));
+    let mut st = Store::default();
+    let pw = st.set_generated("admin", Role::Admin).unwrap();
+    assert!(st.set_generated("bad name!", Role::User).is_err());
+    st.save(&p).unwrap();
+    let json = std::fs::read_to_string(&p).unwrap();
+    assert!(!json.contains(&pw), "plaintext must never be written to disk");
+    let back = Store::load(&p).unwrap();
+    assert!(back.authenticate("admin", &pw).is_some());
+    let _ = std::fs::remove_file(p);
+}

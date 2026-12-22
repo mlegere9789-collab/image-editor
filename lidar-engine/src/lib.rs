@@ -8,6 +8,7 @@
 //! * Nothing here depends on threads-only features beyond rayon, and no GDAL/PROJ,
 //!   so the same code can later be built for WebAssembly.
 
+pub mod accounts;
 pub mod contour;
 pub mod dem;
 pub mod fill;
