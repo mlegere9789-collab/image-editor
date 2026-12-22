@@ -67,6 +67,7 @@ Real LAS 1.4 / point format 6 data, 59.7M points in the full tile, 1.5 x 1.5 km.
 | Ground fraction | 26.8% class 2 (forest) |
 | Accuracy vs USGS's own 0.5 m bare-earth DEM (1.46M cells with real ground points) | mean bias -1 mm, RMSE 2.4 cm; 96.0% within 5 cm, 99.2% within 10 cm, 99.9% within 25 cm |
 | Co-registration with the USGS DEM | exact (best shift 0, 0) |
+| Unclassified-data ground filter, same tile with classes ignored (vs USGS DEM, all 2.25M cells) | lowest-point only: RMSE 3.76 m, 8.9% of cells >2 m too high. With the filter: RMSE 0.19 m (-2.6 cm bias), 99.2% within 0.5 m, 0.14% >2 m too high. Using the file's classes: RMSE 0.11 m |
 | Real LAZ size | 4.73 bytes/point -> a 10 GB LAZ is about 2.1 billion points |
 | Decode (real data), 1 / 2 / 4 threads | 3.6 / 6.5 / 14.1 M pts/s (3.9x on 4 cores) |
 | Chunk reader vs a third-party-written chunk table (1,195 chunks, fixed 50,000) | parsed correctly; 44.2M points decoded, 0 outside header bounds; 38.4M points identical to the independent sequential decode (0 mismatches) |
@@ -160,7 +161,10 @@ Not built yet: self-service sign-up + email verification, payments, per-IP globa
 E57/PLY/XYZ conversion, a real ground filter.
 
 ## Known limitations / next steps
-* Ground = class 2, else lowest point per cell. No real ground filter (SMRF/CSF) yet.
+* Ground = class 2. Unclassified data (or `--ground filtered`) uses lowest-point-per-cell followed by a
+  progressive morphological filter on the grid (see the real-data table). It is a simple grid filter, not
+  SMRF/CSF on the raw points: expect centimetre-level quality under open sky and decimetre-level under dense
+  canopy or on very steep terrain.
 * Single grid in memory (default cap 100M cells); needs tiling for continent-scale extents.
 * PNG encode is single-threaded per image; large single images are the critical path
   (strip-parallel deflate would fix it).

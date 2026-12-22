@@ -16,8 +16,12 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Ground {
+    /// ground-classified points; unclassified data automatically falls back to lowest + ground filter
     Class,
+    /// lowest point per cell, no filtering
     Lowest,
+    /// lowest point per cell, then remove buildings/vegetation with a morphological ground filter
+    Filtered,
     Surface,
 }
 #[derive(Clone, Copy, ValueEnum)]
@@ -189,6 +193,7 @@ fn mode(g: Ground) -> GroundMode {
     match g {
         Ground::Class => GroundMode::Class,
         Ground::Lowest => GroundMode::Lowest,
+        Ground::Filtered => GroundMode::Filtered,
         Ground::Surface => GroundMode::Surface,
     }
 }

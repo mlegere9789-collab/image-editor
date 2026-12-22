@@ -148,7 +148,7 @@ fn blur_rows(data: &mut Vec<f32>, w: usize, r: usize, passes: usize) {
     }
 }
 
-fn transpose(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+pub(crate) fn transpose(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     let mut dst = vec![0f32; src.len()];
     const B: usize = 64;
     dst.par_chunks_mut(h).enumerate().for_each(|(x, col)| {

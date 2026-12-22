@@ -263,7 +263,19 @@ pub extern "C" fn lidar_finish() -> i64 {
             return -1;
         };
         let epsg = st.info.as_ref().and_then(|i| i.epsg);
+        let mode = a.mode;
         let mut d = a.into_dem(epsg);
+        if mode == Mode::Lowest {
+            // unclassified data: strip buildings/vegetation from the lowest-point grid
+            let mut filled = d.data.clone();
+            fill::push_pull(&mut filled, d.w, d.h);
+            let g = crate::ground::pmf(&filled, d.w, d.h, &crate::ground::PmfParams::for_cell(d.metric_x));
+            for (v, keep) in d.data.iter_mut().zip(g) {
+                if !keep {
+                    *v = f32::NAN;
+                }
+            }
+        }
         let holes = fill::push_pull(&mut d.data, d.w, d.h);
         st.dem = Some(d);
         holes as i64

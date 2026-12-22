@@ -16,6 +16,8 @@ pub enum GroundMode {
     Class,
     /// Lowest point per cell (crude bare earth for unclassified data).
     Lowest,
+    /// Lowest point per cell, then a morphological ground filter removes buildings and canopy.
+    Filtered,
     /// Highest point per cell (surface model, DSM): buildings and canopy included.
     Surface,
 }
@@ -28,12 +30,14 @@ pub struct BuildOpts {
     pub batch_points: usize,
     pub verbose: bool,
     pub fast_decode: bool,
+    /// Run the ground filter when data turns out to be unclassified (Class mode falling back to Lowest).
+    pub filter_unclassified: bool,
     /// Decode every k-th LAZ chunk only (instant preview). 1 = full.
     pub preview_stride: usize,
 }
 impl Default for BuildOpts {
     fn default() -> Self {
-        BuildOpts { res: None, mode: GroundMode::Class, max_cells: 100_000_000, batch_points: 4_000_000, verbose: true, fast_decode: true, preview_stride: 1 }
+        BuildOpts { res: None, mode: GroundMode::Class, max_cells: 100_000_000, batch_points: 4_000_000, verbose: true, fast_decode: true, preview_stride: 1, filter_unclassified: true }
     }
 }
 
@@ -125,7 +129,7 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
                                 gcnt[i].fetch_add(1, Relaxed);
                             }
                         }
-                        GroundMode::Lowest => {
+                        GroundMode::Lowest | GroundMode::Filtered => {
                             lmin[i].fetch_min(zkey(z as f32), Relaxed);
                         }
                         GroundMode::Surface => {
@@ -137,8 +141,10 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
             })
             .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     };
-    let mut cur_mode = mode;
+    let want_filter = o.mode == GroundMode::Filtered;
+    let mut cur_mode = if mode == GroundMode::Filtered { GroundMode::Lowest } else { mode };
     let mut first = true;
+    let mut fell_back = false;
     let ground_total = AtomicU64::new(0);
     let points_total = AtomicU64::new(0);
 
@@ -171,8 +177,9 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
             let data = &buf[..nread * rec];
             let (mut g, mut p) = process(data, cur_mode);
             if first && cur_mode == GroundMode::Class && (g as f64) < 0.002 * p as f64 {
-                // data looks unclassified: switch to lowest-point-per-cell and re-bin this batch
+                // data looks unclassified: switch to lowest-point-per-cell (+ ground filter) and re-bin this batch
                 cur_mode = GroundMode::Lowest;
+                fell_back = true;
                 let r = process(data, cur_mode);
                 g = 0;
                 p = r.1;
@@ -201,7 +208,7 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
                 let c = gcnt[i].load(Relaxed);
                 if c > 0 { (gsum[i].load(Relaxed) as f64 / c as f64 / 1000.0 + z0) as f32 } else { f32::NAN }
             }
-            GroundMode::Lowest => {
+            GroundMode::Lowest | GroundMode::Filtered => {
                 let k = lmin[i].load(Relaxed);
                 if k == u32::MAX { f32::NAN } else { zunkey(k) }
             }
@@ -211,6 +218,16 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
             }
         };
     });
+    if mode == GroundMode::Lowest && (want_filter || (fell_back && o.filter_unclassified)) {
+        let t = Instant::now();
+        let mut filled = data.clone();
+        crate::fill::push_pull(&mut filled, w, h);
+        let gnd = crate::ground::pmf(&filled, w, h, &crate::ground::PmfParams::for_cell(res));
+        let removed = data.par_iter_mut().zip(gnd.par_iter()).map(|(d, g)| if !*g && d.is_finite() { *d = f32::NAN; 1u64 } else { 0 }).sum::<u64>();
+        if o.verbose {
+            eprintln!("  ground filter: removed {:.1}% of cells as buildings/vegetation in {:.2}s", 100.0 * removed as f64 / n as f64, t.elapsed().as_secs_f64());
+        }
+    }
     if o.verbose {
         eprintln!(
             "  bin  : {:.2}s wall (decode thread {:.2}s, bin {:.2}s)  {:.1} M pts/s  ground {:.1}%  mode {:?}",

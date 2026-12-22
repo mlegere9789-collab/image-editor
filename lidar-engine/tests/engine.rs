@@ -343,3 +343,35 @@ fn latlon_points_are_projected_to_utm_metres() {
     assert!((u.forward(10.0, -69.0).0 - 500000.0).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn ground_filter_removes_buildings_and_canopy_from_unclassified_data() {
+    let dir = std::env::temp_dir().join(format!("lidar_gf_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("s.laz");
+    synth::generate(&p, 4_000_000, 300.0, true, 6).unwrap();
+    let rmse = |mode: G2| {
+        let mut d = build2(&p, &B2 { res: Some(1.0), mode, verbose: false, ..Default::default() }).unwrap();
+        fill::push_pull(&mut d.data, d.w, d.h);
+        d
+    };
+    let truth = rmse(G2::Class); // class-2 points = known ground
+    let err = |d: &lidar_engine::Dem| {
+        let n = d.w.min(300) * d.h.min(300);
+        let mut s = 0f64;
+        for iy in 0..d.h.min(300) { for ix in 0..d.w.min(300) { let e = (d.data[iy * d.w + ix] - truth.data[iy * d.w + ix]) as f64; s += e * e; } }
+        (s / n as f64).sqrt()
+    };
+    let (raw, filt) = (err(&rmse(G2::Lowest)), err(&rmse(G2::Filtered)));
+    assert!(raw > 0.25, "synthetic scene must contain buildings/canopy that fool the raw lowest-point DEM (raw rmse {raw})");
+    assert!(filt < raw * 0.3, "filter should remove most of the error: raw {raw:.3} m -> filtered {filt:.3} m");
+    // and it must not eat real terrain: on classified ground-only data the filter changes nothing material
+    let mut g = plane(80, 80, 0.3);
+    let gm = lidar_engine::ground::pmf(&g.data, 80, 80, &lidar_engine::ground::PmfParams::for_cell(1.0));
+    assert!(gm.iter().all(|&x| x), "a 17 degree plane is all ground");
+    // a 6 m high 10 m square box on the plane is removed
+    for y in 30..40 { for x in 30..40 { g.data[y * 80 + x] += 6.0; } }
+    let gm = lidar_engine::ground::pmf(&g.data, 80, 80, &lidar_engine::ground::PmfParams::for_cell(1.0));
+    assert!(!gm[35 * 80 + 35] && gm[10 * 80 + 10], "box flagged as object, plane kept");
+    let _ = std::fs::remove_dir_all(dir);
+}
