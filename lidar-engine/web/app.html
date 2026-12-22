@@ -30,9 +30,21 @@
   <label>Username</label><input id="u" type="text" autocomplete="username">
   <label>Password</label><input id="p" type="password" autocomplete="current-password">
   <button id="loginBtn">Sign in</button><div id="loginErr" class="err"></div>
+  <div id="signupToggle" class="hidden" style="margin-top:14px"><a href="#" id="showSignup">Create a free account</a></div>
  </section>
+ <section id="signupPanel" class="panel hidden" style="max-width:380px">
+  <h3 style="margin-top:0">Create a free account</h3>
+  <label>Email</label><input id="su_email" type="text" autocomplete="email">
+  <label>Username</label><input id="su_user" type="text" autocomplete="username">
+  <label>Password (12+ characters)</label><input id="su_pw" type="password" autocomplete="new-password">
+  <input id="su_web" type="text" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px" aria-hidden="true">
+  <label><input id="su_terms" type="checkbox">I accept the <a href="terms.html" target="_blank">terms and privacy notice</a></label>
+  <button id="signupBtn">Sign up</button> <button id="backLogin" class="ghost">Back</button>
+  <div id="signupMsg" class="err"></div>
+ </section>
+ <div id="verifyMsg" class="panel hidden"></div>
  <section id="appPanel" class="hidden">
-  <div class="panel"><div id="limits" class="muted"></div></div>
+  <div class="panel"><div id="limits" class="muted"></div><button id="upgrade" class="hidden" style="margin-top:8px">Upgrade to Pro</button></div>
   <div class="panel">
    <h3 style="margin-top:0">New job</h3>
    <input id="file" type="file" accept=".las,.laz">

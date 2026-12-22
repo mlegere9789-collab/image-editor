@@ -353,3 +353,147 @@ fn results_expire_and_static_pages_have_security_headers() {
     std::thread::sleep(Duration::from_millis(1800));
     assert_eq!(e.req("GET", &format!("/api/uploads/{id}"), Some(&t), None).0, 404);
 }
+
+// ---- sign-up, email verification, billing -------------------------------------------------
+
+fn outbox(e: &Env) -> String {
+    let d = e.dir.join("data/outbox");
+    let mut files: Vec<_> = std::fs::read_dir(&d).map(|r| r.filter_map(|x| x.ok()).map(|x| x.path()).collect()).unwrap_or_default();
+    files.sort();
+    files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect::<Vec<_>>().join("\n---\n")
+}
+fn verify_token_from(mail: &str) -> String {
+    mail.split("verify=").nth(1).expect("verification link in mail").split_whitespace().next().unwrap().to_string()
+}
+const GOOD_PW: &str = "correct-horse-battery";
+fn signup_body(user: &str, email: &str) -> Value {
+    json!({"username": user, "email": email, "password": GOOD_PW, "accept_terms": true, "website": ""})
+}
+
+#[test]
+fn signup_is_closed_by_default_then_flow_verify_login() {
+    let closed = start(|_| {});
+    assert_eq!(closed.req("POST", "/api/signup", None, Some(signup_body("dave", "dave@example.org"))).0, 403);
+    assert_eq!(closed.req("GET", "/api/config", None, None).1["signup_open"], false);
+
+    let e = start(|c| c.public_signup = true);
+    assert_eq!(e.req("GET", "/api/config", None, None).1["signup_open"], true);
+    let (c, v) = e.req("POST", "/api/signup", None, Some(signup_body("Dave_1", "Dave@Example.org ")));
+    assert_eq!(c, 202, "{v}");
+    // not usable until verified
+    let (c, _) = e.req("POST", "/api/login", None, Some(json!({"username": "dave_1", "password": GOOD_PW})));
+    assert_eq!(c, 401, "unverified accounts cannot sign in");
+    let mail = outbox(&e);
+    assert!(mail.contains("To: dave@example.org"), "{mail}");
+    let tok = verify_token_from(&mail);
+    // tampered token refused, real one accepted
+    assert_eq!(e.req("GET", &format!("/api/verify?token={}0", tok), None, None).0, 400);
+    assert_eq!(e.req("GET", &format!("/api/verify?token={}", tok.replace("dave_1", "admin")), None, None).0, 400, "token is bound to the username");
+    let (c, v) = e.req("GET", &format!("/api/verify?token={tok}"), None, None);
+    assert_eq!(c, 200, "{v}");
+    let (c, v) = e.req("POST", "/api/login", None, Some(json!({"username": "dave_1", "password": GOOD_PW})));
+    assert_eq!(c, 200, "{v}");
+    assert_eq!(v["role"], "user");
+    assert_eq!(v["limits"]["jobs_per_month"], 3, "new sign-ups get the free tier");
+    // the password is stored only as a hash
+    let store = std::fs::read_to_string(e.dir.join("accounts.json")).unwrap();
+    assert!(!store.contains(GOOD_PW) && store.contains("$argon2id$"));
+}
+
+#[test]
+fn signup_validation_and_abuse_controls() {
+    let e = start(|c| c.public_signup = true);
+    let post = |b: Value| e.req("POST", "/api/signup", None, Some(b));
+    let mut b = signup_body("erin", "erin@example.org");
+    b["password"] = json!("short");
+    assert_eq!(post(b).0, 400, "weak password");
+    let mut b = signup_body("erin", "erin@example.org");
+    b["password"] = json!("erin-erin-erin-erin");
+    assert_eq!(post(b).0, 400, "password containing the username");
+    assert_eq!(post(signup_body("erin", "erin@mailinator.com")).0, 400, "disposable email");
+    assert_eq!(post(signup_body("erin", "not-an-email")).0, 400);
+    assert_eq!(post(signup_body("admin", "x@example.org")).0, 400, "reserved username");
+    let mut b = signup_body("erin", "erin@example.org");
+    b["accept_terms"] = json!(false);
+    assert_eq!(post(b).0, 400, "terms must be accepted");
+    // honeypot: looks like success, creates nothing
+    let mut b = signup_body("botty", "bot@example.org");
+    b["website"] = json!("http://spam");
+    assert_eq!(post(b).0, 202);
+    assert!(Store::load(&e.dir.join("accounts.json")).unwrap().find("botty").is_none());
+    // duplicate email: identical response, no second account, notice mailed instead
+    assert_eq!(post(signup_body("erin", "erin@example.org")).0, 202);
+    assert_eq!(post(signup_body("erin2", "erin@example.org")).0, 202);
+    let st = Store::load(&e.dir.join("accounts.json")).unwrap();
+    assert!(st.find("erin2").is_none(), "second account for the same email must not exist");
+    assert!(outbox(&e).contains("already has"), "existing owner is notified");
+    // validation failures above cost nothing; the three requests that sent mail (erin, the duplicate, erin3) use the
+    // hourly per-IP budget, so the next one that would send mail is refused
+    assert_eq!(post(signup_body("erin3", "erin3@example.org")).0, 202);
+    let (c, _) = post(signup_body("erin4", "erin4@example.org"));
+    assert_eq!(c, 429, "per-IP mail budget exhausted");
+    // ...but plain validation errors are still answered (typos don't lock anyone out)
+    let mut b = signup_body("erin5", "erin5@example.org");
+    b["password"] = json!("short");
+    assert_eq!(post(b).0, 400);
+}
+
+#[test]
+fn stripe_webhook_upgrades_downgrades_and_rejects_forgeries() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let secret = "whsec_test_secret_123";
+    let sign = |t: u64, body: &str, key: &str| {
+        let mut m = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        m.update(format!("{t}.{body}").as_bytes());
+        m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // disabled without a secret
+    let off = start(|_| {});
+    assert_eq!(unwrap_resp(ureq::post(&format!("{}/api/stripe/webhook", off.base)).send_string("{}")).0, 404);
+
+    let e = start(|c| {
+        c.stripe_webhook_secret = Some(secret.into());
+        c.payment_link = Some("https://buy.stripe.com/test_link".into());
+    });
+    let hook = |sig: Option<String>, body: &str| {
+        let mut r = ureq::post(&format!("{}/api/stripe/webhook", e.base));
+        if let Some(s) = sig {
+            r = r.set("Stripe-Signature", &s);
+        }
+        unwrap_resp(r.send_string(body)).0
+    };
+    let ta = e.login("alice");
+    // billing link carries the username so the webhook can match the payment
+    let (c, v) = e.req("GET", "/api/billing/link", Some(&ta), None);
+    assert_eq!(c, 200);
+    assert!(v["url"].as_str().unwrap().contains("client_reference_id=alice"), "{v}");
+    assert_eq!(e.req("GET", "/api/me", Some(&ta), None).1["role"], "user");
+
+    let ev = r#"{"type":"checkout.session.completed","data":{"object":{"client_reference_id":"alice","customer":"cus_ABC","subscription":"sub_1"}}}"#;
+    let t = now();
+    assert_eq!(hook(None, ev), 400, "missing signature");
+    assert_eq!(hook(Some(format!("t={t},v1={}", sign(t, ev, "wrong-secret"))), ev), 400, "wrong secret");
+    assert_eq!(hook(Some(format!("t={t},v1={}", sign(t, ev, secret))), &ev.replace("alice", "bob")), 400, "body tampered after signing");
+    assert_eq!(hook(Some(format!("t={},v1={}", t - 3600, sign(t - 3600, ev, secret))), ev), 400, "stale (replayed) timestamp");
+    assert_eq!(e.req("GET", "/api/me", Some(&ta), None).1["role"], "user", "forgeries changed nothing");
+    // genuine event: upgrade takes effect on the SAME session immediately
+    assert_eq!(hook(Some(format!("t={t},v1={}", sign(t, ev, secret))), ev), 200);
+    let me = e.req("GET", "/api/me", Some(&ta), None).1;
+    assert_eq!(me["role"], "pro");
+    assert_eq!(me["limits"]["jobs_per_month"], 50);
+    assert_eq!(e.req("GET", "/api/billing/link", Some(&ta), None).0, 409, "already paid");
+    // subscription cancelled -> back to free
+    let cancel = r#"{"type":"customer.subscription.deleted","data":{"object":{"customer":"cus_ABC","status":"canceled"}}}"#;
+    assert_eq!(hook(Some(format!("t={t},v1={}", sign(t, cancel, secret))), cancel), 200);
+    assert_eq!(e.req("GET", "/api/me", Some(&ta), None).1["role"], "user");
+    // a payment event naming a tester or admin must never change their role
+    for who in ["testlogin", "admin"] {
+        let ev2 = format!(r#"{{"type":"checkout.session.completed","data":{{"object":{{"client_reference_id":"{who}","customer":"cus_X"}}}}}}"#);
+        assert_eq!(hook(Some(format!("t={t},v1={}", sign(t, &ev2, secret))), &ev2), 200);
+    }
+    let st = Store::load(&e.dir.join("accounts.json")).unwrap();
+    assert_eq!(st.find("testlogin").unwrap().role, Role::Tester);
+    assert_eq!(st.find("admin").unwrap().role, Role::Admin);
+}

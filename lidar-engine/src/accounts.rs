@@ -17,6 +17,8 @@ use std::path::Path;
 pub enum Role {
     Admin,
     Tester,
+    /// Paid plan (granted by the billing webhook or an admin).
+    Pro,
     User,
 }
 
@@ -31,6 +33,17 @@ pub struct Account {
     pub created_unix: u64,
     #[serde(default)]
     pub password_changed_unix: u64,
+    /// Lower-cased, set for self-signed-up accounts.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Accounts created before email verification existed (and admin-created ones) are verified.
+    #[serde(default = "yes")]
+    pub verified: bool,
+    #[serde(default)]
+    pub stripe_customer: Option<String>,
+}
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +65,8 @@ impl Role {
         match self {
             // Free tier (see pricing plan): small, few jobs, short retention.
             Role::User => Limits { jobs_per_month: Some(3), max_input_bytes: 1_000_000_000, max_output_pixels: 16_000_000, retention_hours: 24, max_concurrent_jobs: 1, can_administer: false },
+            // Paid: big files, many jobs, long retention.
+            Role::Pro => Limits { jobs_per_month: Some(50), max_input_bytes: HARD_MAX_INPUT_BYTES, max_output_pixels: 64_000_000, retention_hours: 720, max_concurrent_jobs: 1, can_administer: false },
             // Trusted tester: no quota, no payment, but safety caps remain and no admin rights.
             Role::Tester => Limits { jobs_per_month: None, max_input_bytes: HARD_MAX_INPUT_BYTES, max_output_pixels: 120_000_000, retention_hours: 72, max_concurrent_jobs: 1, can_administer: false },
             Role::Admin => Limits { jobs_per_month: None, max_input_bytes: HARD_MAX_INPUT_BYTES, max_output_pixels: 120_000_000, retention_hours: 168, max_concurrent_jobs: 2, can_administer: true },
@@ -125,7 +140,7 @@ impl Store {
         let phc = acct.map(|a| a.password_hash.as_str()).unwrap_or(DUMMY_PHC.get_or_init(|| hash_password("dummy-password-for-timing").unwrap()));
         let ok = PasswordHash::new(phc).ok().map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok()).unwrap_or(false);
         match acct {
-            Some(a) if ok && !a.disabled => Some(a),
+            Some(a) if ok && !a.disabled && a.verified => Some(a),
             _ => None,
         }
     }
@@ -145,9 +160,80 @@ impl Store {
                 a.disabled = false;
                 a.password_changed_unix = t;
             }
-            None => self.accounts.push(Account { username: u, password_hash: h, role, disabled: false, created_unix: t, password_changed_unix: t }),
+            None => self.accounts.push(Account { username: u, password_hash: h, role, disabled: false, created_unix: t, password_changed_unix: t, email: None, verified: true, stripe_customer: None }),
         }
         Ok(pw)
+    }
+}
+
+const DISPOSABLE: &[&str] = &["mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com", "temp-mail.org", "yopmail.com", "trashmail.com", "sharklasers.com", "getnada.com", "dispostable.com", "maildrop.cc", "fakeinbox.com", "throwawaymail.com", "mintemail.com", "mohmal.com", "emailondeck.com"];
+const COMMON_PW: &[&str] = &["password1234", "123456789012", "qwertyuiop12", "iloveyou1234", "letmein12345", "administrator", "welcome12345", "passwordpassword"];
+
+/// Practical email check (not RFC-complete): one @, sane characters, a dotted domain, no disposable provider.
+pub fn normalize_email(raw: &str) -> std::result::Result<String, String> {
+    let e = raw.trim().to_ascii_lowercase();
+    let (local, domain) = e.split_once('@').ok_or("enter a valid email address")?;
+    let ok_local = !local.is_empty() && local.len() <= 64 && local.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+    let ok_dom = domain.len() <= 190 && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !domain.contains("..")
+        && domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    if !ok_local || !ok_dom || e.len() > 254 {
+        return Err("enter a valid email address".into());
+    }
+    if DISPOSABLE.contains(&domain) {
+        return Err("disposable email addresses are not accepted".into());
+    }
+    Ok(e)
+}
+
+pub fn password_policy(pw: &str, username: &str) -> std::result::Result<(), String> {
+    if pw.chars().count() < 12 {
+        return Err("password must be at least 12 characters".into());
+    }
+    if pw.len() > 200 {
+        return Err("password is too long".into());
+    }
+    let lower = pw.to_ascii_lowercase();
+    if COMMON_PW.contains(&lower.as_str()) || lower.contains(&username.to_ascii_lowercase()) && !username.is_empty() {
+        return Err("password is too easy to guess".into());
+    }
+    let distinct: std::collections::HashSet<char> = pw.chars().collect();
+    if distinct.len() < 6 {
+        return Err("password is too repetitive".into());
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn find_by_email(&self, email: &str) -> Option<&Account> {
+        self.accounts.iter().find(|a| a.email.as_deref() == Some(email))
+    }
+    pub fn find_by_customer(&mut self, cust: &str) -> Option<&mut Account> {
+        self.accounts.iter_mut().find(|a| a.stripe_customer.as_deref() == Some(cust))
+    }
+    /// Self-service sign-up: unverified `User` account, chosen password. Errors are user-facing.
+    pub fn create_unverified(&mut self, username: &str, email: &str, password: &str) -> std::result::Result<(), String> {
+        let u = username.trim().to_ascii_lowercase();
+        if u.len() < 3 || u.len() > 32 || !u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err("username must be 3-32 characters: letters, digits, _ or -".into());
+        }
+        if ["admin", "root", "administrator", "support", "testlogin", "system"].contains(&u.as_str()) {
+            return Err("that username is reserved".into());
+        }
+        password_policy(password, &u)?;
+        if self.find(&u).is_some() {
+            return Err("that username is taken".into());
+        }
+        let h = hash_password(password).map_err(|e| e.to_string())?;
+        let t = now();
+        self.accounts.push(Account { username: u, password_hash: h, role: Role::User, disabled: false, created_unix: t, password_changed_unix: t, email: Some(email.to_string()), verified: false, stripe_customer: None });
+        Ok(())
+    }
+    /// Drop sign-ups that never verified their email.
+    pub fn purge_unverified(&mut self, older_than_secs: u64) -> usize {
+        let cutoff = now().saturating_sub(older_than_secs);
+        let before = self.accounts.len();
+        self.accounts.retain(|a| a.verified || a.created_unix > cutoff);
+        before - self.accounts.len()
     }
 }
 

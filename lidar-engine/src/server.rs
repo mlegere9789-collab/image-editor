@@ -51,6 +51,18 @@ pub struct Config {
     pub keep_inputs: bool,
     pub upload_ttl: Duration,
     pub cleanup_every: Duration,
+    /// Allow anyone to create a (free, email-verified) account.
+    pub public_signup: bool,
+    /// Public origin used in emailed links, e.g. https://lidar.example.com
+    pub base_url: String,
+    /// Stripe webhook signing secret (enables /api/stripe/webhook). Keep it out of the repo.
+    pub stripe_webhook_secret: Option<String>,
+    /// Stripe Payment Link URL; the signed-in username is appended as client_reference_id.
+    pub payment_link: Option<String>,
+    /// Program that reads a complete RFC822 message on stdin (e.g. "sendmail -t"). None = outbox files only.
+    pub mail_command: Option<String>,
+    /// Also write every outgoing email to data/outbox (development / audit).
+    pub write_outbox: bool,
 }
 
 impl Config {
@@ -62,6 +74,7 @@ impl Config {
             session_ttl: Duration::from_secs(12 * 3600), max_chunk: 16 << 20,
             total_storage_budget: 200 << 30, lockout_after: 5, lockout_for: Duration::from_secs(900),
             keep_inputs: false, upload_ttl: Duration::from_secs(24 * 3600), cleanup_every: Duration::from_secs(30),
+            public_signup: false, base_url: "http://127.0.0.1:8080".into(), stripe_webhook_secret: None, payment_link: None, mail_command: None, write_outbox: true,
         }
     }
 }
@@ -144,6 +157,8 @@ pub struct Shared {
     cv: Condvar,
     usage: Mutex<HashMap<String, u32>>,
     fails: Mutex<HashMap<String, Fail>>,
+    buckets: Mutex<HashMap<String, (f64, Instant)>>,
+    mail_seq: std::sync::atomic::AtomicU64,
     secret: [u8; 32],
     stop: AtomicBool,
 }
@@ -252,13 +267,15 @@ fn role_name(r: Role) -> &'static str {
     match r {
         Role::Admin => "admin",
         Role::Tester => "tester",
+        Role::Pro => "pro",
         Role::User => "user",
     }
 }
 fn priority(r: Role) -> u8 {
     match r {
-        Role::Admin => 2,
-        Role::Tester => 1,
+        Role::Admin => 3,
+        Role::Tester => 2,
+        Role::Pro => 1,
         Role::User => 0,
     }
 }
@@ -595,7 +612,7 @@ fn job_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
     if std::fs::create_dir_all(&dir).is_err() {
         return Err(err(500, "storage error"));
     }
-    let big = matches!(u.role, Role::Tester | Role::Admin);
+    let big = matches!(u.role, Role::Tester | Role::Admin | Role::Pro);
     jobs.insert(id.clone(), Job {
         owner: u.name.clone(), upload: uid.to_string(), dir,
         params: JobParams { layers, detail, contours, interval, preview, res },
@@ -885,6 +902,13 @@ fn cleanup_loop(sh: Arc<Shared>) {
         let now = Instant::now();
         sh.sessions.lock().unwrap().retain(|_, s| s.expires > now);
         sh.fails.lock().unwrap().retain(|_, f| f.locked_until.map(|t| t > now).unwrap_or(now.duration_since(f.first) < Duration::from_secs(900)));
+        {
+            let mut acc = sh.accounts.write().unwrap();
+            if acc.purge_unverified(48 * 3600) > 0 {
+                let _ = acc.save(&sh.cfg.accounts_path);
+            }
+        }
+        sh.buckets.lock().unwrap().retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(7200));
         let mut dead = Vec::new();
         {
             let mut jobs = sh.jobs.lock().unwrap();
@@ -927,7 +951,8 @@ fn admin_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
     let role = match b["role"].as_str().unwrap_or("user") {
         "user" => Role::User,
         "tester" => Role::Tester,
-        _ => return Err(err(400, "role must be user or tester (admins are created from the command line)")),
+        "pro" => Role::Pro,
+        _ => return Err(err(400, "role must be user, pro or tester (admins are created from the command line)")),
     };
     let mut acc = sh.accounts.write().unwrap();
     if let Some(e) = acc.find(name) {
@@ -964,9 +989,210 @@ fn admin_stats(sh: &Shared, u: &AuthUser) -> ApiResult {
               "uploads": up.len(), "upload_bytes": up.values().map(|x| x.size).sum::<u64>(), "sessions": sh.sessions.lock().unwrap().len()}))
 }
 
+// ---------------------------------------------------------------------------- sign-up, email, billing
+
+/// Token bucket: `cap` burst, refilling `per_sec`. Err carries seconds until a token is free.
+fn rate(sh: &Shared, key: String, cap: f64, per_sec: f64) -> std::result::Result<(), ApiErr> {
+    let now = Instant::now();
+    let mut b = sh.buckets.lock().unwrap();
+    if b.len() > 50_000 {
+        b.retain(|_, (t, at)| *t < cap || now.duration_since(*at) < Duration::from_secs(3600)); // bound memory
+    }
+    let e = b.entry(key).or_insert((cap, now));
+    e.0 = (e.0 + now.duration_since(e.1).as_secs_f64() * per_sec).min(cap);
+    e.1 = now;
+    if e.0 >= 1.0 {
+        e.0 -= 1.0;
+        Ok(())
+    } else {
+        Err(ApiErr(429, "too many requests; slow down and try again shortly".into(), Some(((1.0 - e.0) / per_sec).ceil() as u64)))
+    }
+}
+
+fn send_mail(sh: &Shared, to: &str, subject: &str, body: &str) {
+    // `to` was validated by normalize_email (no control characters or separators), so it cannot inject headers
+    let msg = format!("To: {to}\nSubject: {subject}\nContent-Type: text/plain; charset=utf-8\n\n{body}\n");
+    if sh.cfg.write_outbox {
+        let n = sh.mail_seq.fetch_add(1, Ordering::SeqCst);
+        let dir = sh.cfg.data_dir.join("outbox");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{:06}-{}.txt", n, now_unix())), &msg);
+    }
+    if let Some(cmd) = &sh.cfg.mail_command {
+        if let Ok(mut c) = std::process::Command::new("sh").arg("-c").arg(cmd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            if let Some(mut i) = c.stdin.take() {
+                let _ = i.write_all(msg.as_bytes());
+            }
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+        }
+    }
+}
+
+fn verify_token(sh: &Shared, user: &str, exp: u64) -> String {
+    let mut m = Hmac::<Sha256>::new_from_slice(&sh.secret).unwrap();
+    m.update(format!("verify|{user}|{exp}").as_bytes());
+    m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn public_config(sh: &Shared) -> ApiResult {
+    ok(json!({"signup_open": sh.cfg.public_signup, "billing": sh.cfg.payment_link.is_some()}))
+}
+
+fn signup(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
+    if !sh.cfg.public_signup {
+        return Err(err(403, "sign-ups are closed; ask the administrator for an account"));
+    }
+    // loose limit on attempts (typos are normal); the strict budget below only applies to requests that send mail
+    rate(sh, format!("signup_try|{ip}"), 30.0, 30.0 / 3600.0)?;
+    let b = read_json(req)?;
+    if b["website"].as_str().map(|s| !s.is_empty()).unwrap_or(false) {
+        // honeypot field that real users never see: pretend success, create nothing
+        return Ok(json_resp(202, json!({"message": "check your email to finish signing up"})));
+    }
+    if b["accept_terms"].as_bool() != Some(true) {
+        return Err(err(400, "you must accept the terms to create an account"));
+    }
+    let email = crate::accounts::normalize_email(b["email"].as_str().unwrap_or("")).map_err(|e| err(400, e))?;
+    let username = b["username"].as_str().unwrap_or("").to_string();
+    let password = b["password"].as_str().unwrap_or("").to_string();
+    let generic = || Ok(json_resp(202, json!({"message": "check your email to finish signing up"})));
+    // anything past this point can send an email: 3 per hour per IP and 200 per hour overall (no mail-bombing a victim)
+    let spend = || -> std::result::Result<(), ApiErr> {
+        rate(sh, format!("signup_mail|{ip}"), 3.0, 3.0 / 3600.0)?;
+        rate(sh, "signup_mail|*".into(), 200.0, 200.0 / 3600.0)
+    };
+    let mut acc = sh.accounts.write().unwrap();
+    if let Some(existing) = acc.find_by_email(&email) {
+        // do not reveal that the address is registered: same response, different email
+        spend()?;
+        let note = if existing.verified { "Someone (hopefully you) tried to sign up with this address, but it already has an account. Sign in instead." } else { "This address already has a pending sign-up. Use the verification link we sent earlier." };
+        drop(acc);
+        send_mail(sh, &email, "LiDAR to PNG: sign-up", note);
+        return generic();
+    }
+    // validate first (cheap, no mail), then spend budget, then create
+    let probe = acc.find(&username).is_some();
+    if probe {
+        return Err(err(400, "that username is taken"));
+    }
+    crate::accounts::password_policy(&password, username.trim()).map_err(|e| err(400, e))?;
+    spend()?;
+    acc.create_unverified(&username, &email, &password).map_err(|e| err(400, e))?;
+    acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save account"))?;
+    drop(acc);
+    let user = username.trim().to_ascii_lowercase();
+    let exp = now_unix() + 86400;
+    let link = format!("{}/app.html?verify={user}.{exp}.{}", sh.cfg.base_url.trim_end_matches('/'), verify_token(sh, &user, exp));
+    send_mail(sh, &email, "Confirm your LiDAR to PNG account", &format!("Welcome, {user}!\n\nConfirm your email to activate the account (link valid 24 hours):\n{link}\n\nIf you did not sign up, ignore this message."));
+    generic()
+}
+
+fn verify_email(sh: &Shared, q: &str, ip: &str) -> ApiResult {
+    rate(sh, format!("verify|{ip}"), 20.0, 20.0 / 600.0)?;
+    let tok = query(q, "token").unwrap_or_default();
+    let parts: Vec<&str> = tok.split('.').collect();
+    let bad = || err(400, "this link is invalid or has expired");
+    let [user, exp, sig] = parts.as_slice() else { return Err(bad()) };
+    let exp: u64 = exp.parse().map_err(|_| bad())?;
+    if exp < now_unix() || !ct_eq(sig.as_bytes(), verify_token(sh, user, exp).as_bytes()) {
+        return Err(bad());
+    }
+    let mut acc = sh.accounts.write().unwrap();
+    let a = acc.find_mut(user).ok_or_else(bad)?;
+    a.verified = true;
+    acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save account"))?;
+    ok(json!({"verified": true, "username": user}))
+}
+
+fn billing_link(sh: &Shared, u: &AuthUser) -> ApiResult {
+    let Some(base) = &sh.cfg.payment_link else { return Err(err(404, "billing is not enabled")) };
+    if u.role != Role::User {
+        return Err(err(409, "your account is already on a paid or special plan"));
+    }
+    let email = sh.accounts.read().unwrap().find(&u.name).and_then(|a| a.email.clone());
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let mut url = format!("{base}{sep}client_reference_id={}", u.name);
+    if let Some(e) = email {
+        url.push_str(&format!("&prefilled_email={}", e.replace('+', "%2B").replace('@', "%40")));
+    }
+    ok(json!({"url": url}))
+}
+
+/// Stripe webhook. Verifies `Stripe-Signature` (t=<unix>,v1=<hex HMAC-SHA256 of "t.body">) with a 5 minute tolerance,
+/// then upgrades/downgrades by client_reference_id / customer id. Admin and tester accounts are never touched.
+fn stripe_webhook(sh: &Shared, req: &mut Request) -> ApiResult {
+    let Some(secret) = &sh.cfg.stripe_webhook_secret else { return Err(err(404, "not found")) };
+    let sig_h = req.headers().iter().find(|h| h.field.equiv("Stripe-Signature")).map(|h| h.value.as_str().to_string()).ok_or_else(|| err(400, "missing signature"))?;
+    let mut body = Vec::new();
+    req.as_reader().take(256 * 1024 + 1).read_to_end(&mut body).map_err(|_| err(400, "unreadable body"))?;
+    if body.len() > 256 * 1024 {
+        return Err(err(413, "payload too large"));
+    }
+    let mut t = 0u64;
+    let mut v1: Vec<String> = Vec::new();
+    for part in sig_h.split(',') {
+        match part.split_once('=') {
+            Some(("t", v)) => t = v.parse().unwrap_or(0),
+            Some(("v1", v)) => v1.push(v.to_string()),
+            _ => {}
+        }
+    }
+    let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    m.update(t.to_string().as_bytes());
+    m.update(b".");
+    m.update(&body);
+    let expect: String = m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let fresh = now_unix().abs_diff(t) <= 300;
+    if !fresh || !v1.iter().any(|s| ct_eq(s.as_bytes(), expect.as_bytes())) {
+        return Err(err(400, "invalid signature"));
+    }
+    let ev: Value = serde_json::from_slice(&body).map_err(|_| err(400, "invalid JSON"))?;
+    let obj = &ev["data"]["object"];
+    let mut acc = sh.accounts.write().unwrap();
+    let mut changed = None;
+    match ev["type"].as_str().unwrap_or("") {
+        "checkout.session.completed" => {
+            if let Some(user) = obj["client_reference_id"].as_str() {
+                if let Some(a) = acc.find_mut(user) {
+                    if a.role == Role::User {
+                        a.role = Role::Pro;
+                    }
+                    if let Some(c) = obj["customer"].as_str() {
+                        a.stripe_customer = Some(c.to_string());
+                    }
+                    changed = Some(a.username.clone());
+                }
+            }
+        }
+        "customer.subscription.deleted" | "customer.subscription.updated" => {
+            let status = obj["status"].as_str().unwrap_or("canceled");
+            let dead = ev["type"] == "customer.subscription.deleted" || ["canceled", "unpaid", "incomplete_expired"].contains(&status);
+            if dead {
+                if let Some(a) = obj["customer"].as_str().and_then(|c| acc.find_by_customer(c)) {
+                    if a.role == Role::Pro {
+                        a.role = Role::User;
+                    }
+                    changed = Some(a.username.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(u) = &changed {
+        acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save accounts"))?;
+        drop(acc);
+        // new limits apply at once: the next request re-reads the role, no re-login needed
+        let _ = u;
+    }
+    ok(json!({"received": true, "applied": changed}))
+}
+
 // ---------------------------------------------------------------------------- routing
 
-const STATIC_FILES: [(&str, &str); 9] = [
+const STATIC_FILES: [(&str, &str); 10] = [
+    ("terms.html", "text/html; charset=utf-8"),
     ("app.html", "text/html; charset=utf-8"), ("app.js", "text/javascript"), ("index.html", "text/html; charset=utf-8"),
     ("local.js", "text/javascript"), ("engine.js", "text/javascript"), ("worker.js", "text/javascript"),
     ("pipeline.js", "text/javascript"), ("lidar_engine.wasm", "application/wasm"), ("style.css", "text/css"),
@@ -996,10 +1222,20 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
         }
         return download(sh, id, file, q);
     }
-    if let (Method::Post, ["api", "login"]) = (&method, seg.as_slice()) {
-        return login(sh, req, ip);
+    match (&method, seg.as_slice()) {
+        (Method::Post, ["api", "login"]) => {
+            rate(sh, format!("login|{ip}"), 30.0, 0.5)?;
+            return login(sh, req, ip);
+        }
+        (Method::Get, ["api", "config"]) => return public_config(sh),
+        (Method::Post, ["api", "signup"]) => return signup(sh, req, ip),
+        (Method::Get, ["api", "verify"]) => return verify_email(sh, q, ip),
+        (Method::Post, ["api", "stripe", "webhook"]) => return stripe_webhook(sh, req),
+        _ => {}
     }
     let u = authenticate(sh, req)?;
+    // per-user ceiling on API calls (chunk uploads are sequential and bounded by bandwidth, so they pass easily)
+    rate(sh, format!("user|{}", u.name), 600.0, 60.0)?;
     let id_ok = |s: &str| if valid_id(s) { Ok(()) } else { Err(err(404, "not found")) };
     match (&method, seg.as_slice()) {
         (Method::Post, ["api", "logout"]) => {
@@ -1009,6 +1245,7 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
             }
             ok(json!({"ok": true}))
         }
+        (Method::Get, ["api", "billing", "link"]) => billing_link(sh, &u),
         (Method::Get, ["api", "me"]) => ok(json!({"username": u.name, "role": role_name(u.role), "limits": limits_json(&u.limits), "jobs_this_month": month_jobs(sh, &u.name)})),
         (Method::Post, ["api", "uploads"]) => upload_create(sh, &u, req),
         (Method::Get, ["api", "uploads", id]) => {
@@ -1111,7 +1348,7 @@ pub fn start(cfg: Config) -> Result<RunningServer> {
     let shared = Arc::new(Shared {
         cfg: cfg.clone(), accounts: RwLock::new(accounts), sessions: Mutex::new(HashMap::new()), uploads: Mutex::new(HashMap::new()),
         jobs: Mutex::new(HashMap::new()), queue: Mutex::new(Vec::new()), cv: Condvar::new(), usage: Mutex::new(usage),
-        fails: Mutex::new(HashMap::new()), secret, stop: AtomicBool::new(false),
+        fails: Mutex::new(HashMap::new()), buckets: Mutex::new(HashMap::new()), mail_seq: std::sync::atomic::AtomicU64::new(0), secret, stop: AtomicBool::new(false),
     });
     let mut threads = Vec::new();
     for _ in 0..cfg.http_threads.max(1) {

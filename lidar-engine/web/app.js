@@ -140,4 +140,31 @@ $('mk').onclick = async () => {
   } catch (e) { $('newpw').textContent = e.message; }
 };
 
-if (token) loadMe().catch(() => signOut());
+// ---- self-service sign-up, email verification, upgrade
+async function initPublic() {
+  try {
+    const c = await api('GET', '/api/config');
+    $('signupToggle').classList.toggle('hidden', !c.signup_open);
+  } catch {}
+  const v = new URLSearchParams(location.search).get('verify');
+  if (v) {
+    const box = $('verifyMsg'); box.classList.remove('hidden');
+    try { const r = await api('GET', '/api/verify?token=' + encodeURIComponent(v)); box.textContent = `Email confirmed for ${r.username}. You can sign in now.`; }
+    catch (e) { box.textContent = e.message; }
+    history.replaceState(null, '', location.pathname);
+  }
+}
+$('showSignup').onclick = (e) => { e.preventDefault(); $('loginPanel').classList.add('hidden'); $('signupPanel').classList.remove('hidden'); };
+$('backLogin').onclick = () => { $('signupPanel').classList.add('hidden'); $('loginPanel').classList.remove('hidden'); };
+$('signupBtn').onclick = async () => {
+  $('signupMsg').className = 'err'; $('signupMsg').textContent = '';
+  try {
+    const r = await api('POST', '/api/signup', { email: $('su_email').value, username: $('su_user').value, password: $('su_pw').value, accept_terms: $('su_terms').checked, website: $('su_web').value });
+    $('signupMsg').className = 'muted'; $('signupMsg').textContent = r.message + ' (the link expires in 24 hours).'; $('su_pw').value = '';
+  } catch (e) { $('signupMsg').textContent = e.message; }
+};
+$('upgrade').onclick = async () => { try { location.href = (await api('GET', '/api/billing/link')).url; } catch (e) { $('err').textContent = e.message; } };
+initPublic().then(async () => {
+  try { const c = await api('GET', '/api/config'); window.__billing = c.billing; } catch {}
+  if (token) loadMe().then(() => $('upgrade').classList.toggle('hidden', !(window.__billing && me.role === 'user'))).catch(() => signOut());
+});

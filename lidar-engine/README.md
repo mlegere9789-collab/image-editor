@@ -101,6 +101,24 @@ the browser DEM with the native engine's DEM cell by cell:
 * **Admin API:** list/create/disable/enable users, queue stats (testers get 403). Admins can't be created
   or edited through the API.
 
+### Accounts, sign-up and billing
+* `lidar serve --open-signup --base-url https://your.domain` lets anyone create a free account: unique email,
+  password policy (12+ chars, not containing the username), reserved names, disposable-email blocklist, hidden
+  honeypot field, terms checkbox, email verification link (HMAC-signed, 24 h, bound to the username) and
+  deletion of unverified accounts after 48 h. Loose limit on attempts (30/h/IP) so typos don't lock anyone out;
+  strict budget (3/h/IP, 200/h overall) on anything that sends mail. A sign-up with an already-registered address
+  returns the same response and mails the owner instead (no account enumeration, no mail-bombing).
+* Mail: every message is written to `data/outbox/`; set `--mail-command "sendmail -t"` (or any program that
+  reads a full message on stdin) to actually deliver it.
+* **Pro plan:** 10 GB files, 50 jobs/month, 64 Mpx, 30 day retention, queue priority over free. Create a Stripe
+  Payment Link, pass it as `--payment-link`, and point a Stripe webhook at `/api/stripe/webhook` with
+  `LIDAR_STRIPE_WEBHOOK_SECRET` set. The signature (`t=...,v1=HMAC-SHA256`) is verified with a 5 minute
+  tolerance; `checkout.session.completed` upgrades the user named by `client_reference_id`, cancellation /
+  unpaid events downgrade them, and admin/tester accounts are never touched. Tested with locally signed events;
+  not yet tried against live Stripe.
+* Per-IP limits on login (and a per-user API ceiling of 60 req/s) in addition to the account lockout.
+* `web/terms.html` is starter text only: get it reviewed before launch.
+
 Deploy notes: bind to localhost and put Caddy/nginx in front for TLS, request timeouts and
 `--trust-proxy` (only then is `X-Forwarded-For` used for lockouts). Run as an unprivileged user with the
 data directory on a disk sized for ~2x your largest allowed upload x concurrent users. State other than

@@ -62,6 +62,21 @@ enum Cmd {
         workers: usize,
         #[arg(long, default_value_t = 7200)]
         job_timeout_secs: u64,
+        /// Let anyone create a free, email-verified account
+        #[arg(long)]
+        open_signup: bool,
+        /// Public origin used in emailed links (https://your.domain)
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        base_url: String,
+        /// Stripe webhook signing secret (prefer the env var; never commit it)
+        #[arg(long, env = "LIDAR_STRIPE_WEBHOOK_SECRET", hide_env_values = true)]
+        stripe_webhook_secret: Option<String>,
+        /// Stripe Payment Link URL for the Pro plan
+        #[arg(long, env = "LIDAR_PAYMENT_LINK")]
+        payment_link: Option<String>,
+        /// Mail program that reads a full message on stdin, e.g. "sendmail -t"
+        #[arg(long, env = "LIDAR_MAIL_COMMAND")]
+        mail_command: Option<String>,
     },
     /// Manage accounts (hashes only are stored; plaintext is shown once)
     Accounts {
@@ -177,12 +192,17 @@ fn main() -> Result<()> {
         Cmd::Gen { out, points, size_m, no_compress, format } => {
             synth::generate(&out, points, size_m, !no_compress, format)?;
         }
-        Cmd::Serve { addr, data, accounts, static_dir, trust_proxy, workers, job_timeout_secs } => {
+        Cmd::Serve { addr, data, accounts, static_dir, trust_proxy, workers, job_timeout_secs, open_signup, base_url, stripe_webhook_secret, payment_link, mail_command } => {
             let mut cfg = lidar_engine::server::Config::new(data, accounts, static_dir, std::env::current_exe()?);
             cfg.addr = addr;
             cfg.trust_proxy = trust_proxy;
             cfg.workers = workers;
             cfg.job_timeout = std::time::Duration::from_secs(job_timeout_secs);
+            cfg.public_signup = open_signup;
+            cfg.base_url = base_url;
+            cfg.stripe_webhook_secret = stripe_webhook_secret;
+            cfg.payment_link = payment_link;
+            cfg.mail_command = mail_command;
             let srv = lidar_engine::server::start(cfg)?;
             eprintln!("lidar server listening on http://{}  (Ctrl-C to stop)", srv.addr);
             loop {
@@ -217,6 +237,7 @@ fn main() -> Result<()> {
                         (Some(r), _) => r,
                         (None, "admin") => Role::Admin,
                         (None, "tester") => Role::Tester,
+                        (None, "pro") => Role::Pro,
                         _ => Role::User,
                     };
                     let pw = st.set_generated(&username, role)?;
