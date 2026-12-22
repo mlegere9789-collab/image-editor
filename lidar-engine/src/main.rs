@@ -193,9 +193,18 @@ fn mode(g: Ground) -> GroundMode {
     }
 }
 
-fn load_dem(input: &Path, res: Option<f64>, g: Ground, preview: usize, max_cells: usize, fill_voids: bool) -> Result<Dem> {
+fn load_dem(input: &Path, res: Option<f64>, g: Ground, preview: usize, max_cells: usize, fill_voids: bool, workdir: &Path) -> Result<Dem> {
     let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let t = Instant::now();
+    if lidar_engine::convert::is_convertible(&ext) {
+        let tmp = workdir.join("converted.las");
+        let t0 = Instant::now();
+        let c = lidar_engine::convert::to_las(input, &tmp)?;
+        eprintln!("  convert: {} points{}{} in {:.1}s", c.points, if c.skipped > 0 { format!(" ({} unreadable lines skipped)", c.skipped) } else { String::new() }, if c.reprojected { format!(", lat/lon projected to EPSG:{}", c.epsg.unwrap()) } else { String::new() }, t0.elapsed().as_secs_f64());
+        let r = load_dem(&tmp, res, g, preview, max_cells, fill_voids, workdir);
+        let _ = std::fs::remove_file(&tmp);
+        return r;
+    }
     let mut d = match ext.as_str() {
         "las" | "laz" => build_from_las(input, &BuildOpts { res, mode: mode(g), preview_stride: preview, max_cells, ..Default::default() })?,
         "tif" | "tiff" => grids::read_geotiff(input)?,
@@ -377,7 +386,7 @@ fn main() -> Result<()> {
         }
         Cmd::Dem { input, out, res, ground, no_fill } => {
             let t = Instant::now();
-            let d = load_dem(&input, res, ground, 1, 100_000_000, !no_fill)?;
+            let d = load_dem(&input, res, ground, 1, 100_000_000, !no_fill, out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
             grids::write_cache(&out, &d)?;
             let (lo, hi) = d.z_range();
             eprintln!("  wrote {} ({}x{}, z {:.1}..{:.1}) total {:.2}s, peak RSS {:.0} MB", out.display(), d.w, d.h, lo, hi, t.elapsed().as_secs_f64(), rss_peak_mb());
@@ -385,7 +394,7 @@ fn main() -> Result<()> {
         Cmd::Render { input, out_dir, layers: lstr, detail, res, ground, preview, contours, interval, scale, max_pixels, max_cells, cache, zfactor } => {
             let t_all = Instant::now();
             std::fs::create_dir_all(&out_dir)?;
-            let dem = load_dem(&input, res, ground, preview, max_cells, true)?;
+            let dem = load_dem(&input, res, ground, preview, max_cells, true, &out_dir)?;
             if let Some(c) = &cache {
                 grids::write_cache(c, &dem)?;
             }

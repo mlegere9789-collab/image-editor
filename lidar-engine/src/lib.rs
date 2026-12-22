@@ -10,6 +10,9 @@
 
 pub mod accum;
 pub mod contour;
+#[cfg(feature = "native")]
+pub mod convert;
+pub mod geo;
 pub mod fill;
 pub mod las;
 pub mod layers;

@@ -229,3 +229,117 @@ fn evlr_projection_record_is_parsed() {
     // truncated record must not panic
     assert_eq!(parse_projection_evlrs(&e[..e.len() - 5], 1).0, None);
 }
+
+// ---- other formats ----------------------------------------------------------------------------
+
+use lidar_engine::convert;
+use lidar_engine::dem::{BuildOpts as B2, GroundMode as G2, build_from_las as build2};
+
+fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("lidar_conv_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+/// points on the plane z = 0.1 x + 0.05 y over a 100 m square at a metric-looking origin
+fn plane_pts() -> Vec<(f64, f64, f64)> {
+    let mut v = Vec::new();
+    for i in 0..100 {
+        for j in 0..100 {
+            let (x, y) = (500000.0 + i as f64 + 0.5, 4500000.0 + j as f64 + 0.5);
+            v.push((x, y, 0.1 * (x - 500000.0) + 0.05 * (y - 4500000.0) + 200.0));
+        }
+    }
+    v
+}
+fn check_plane_dem(las: &std::path::Path) {
+    let d = build2(las, &B2 { res: Some(1.0), mode: G2::Lowest, verbose: false, ..Default::default() }).unwrap();
+    assert!(d.valid_count() > 9000);
+    let mut worst = 0f32;
+    for iy in 0..d.h.min(100) {
+        for ix in 0..d.w.min(100) {
+            let v = d.data[iy * d.w + ix];
+            if v.is_finite() {
+                // lowest-point mode keeps the point's own height; each input point sits exactly on its cell's NW corner
+                let (x, y) = (d.min_x + ix as f64 * d.res_x, d.max_y - iy as f64 * d.res_y);
+                worst = worst.max((v as f64 - (0.1 * (x - 500000.0) + 0.05 * (y - 4500000.0) + 200.0)).abs() as f32);
+            }
+        }
+    }
+    assert!(worst < 0.002, "plane reproduced within 2 mm, worst {worst}");
+}
+
+#[test]
+fn text_and_ply_formats_convert_to_the_same_dem() {
+    use std::io::Write;
+    let d = tmpdir("fmt");
+    let pts = plane_pts();
+    // 1) whitespace xyz with comment lines and trailing columns
+    let mut f = std::fs::File::create(d.join("a.xyz")).unwrap();
+    writeln!(f, "# exported by something\n// another comment").unwrap();
+    for p in &pts { writeln!(f, "{:.3} {:.3} {:.3} 120 255 0 0", p.0, p.1, p.2).unwrap(); }
+    // 2) CSV with header, different column order and a classification column
+    let mut f = std::fs::File::create(d.join("b.csv")).unwrap();
+    writeln!(f, "Z,Y,X,Classification").unwrap();
+    for p in &pts { writeln!(f, "{:.3},{:.3},{:.3},2", p.2, p.1, p.0).unwrap(); }
+    // 3) PLY ascii and 4) PLY binary little endian with extra float property
+    let hdr = |fmt: &str| format!("ply\nformat {fmt} 1.0\nelement vertex {}\nproperty double x\nproperty double y\nproperty double z\nproperty float intensity\nend_header\n", pts.len());
+    let mut f = std::fs::File::create(d.join("c.ply")).unwrap();
+    f.write_all(hdr("ascii").replace("double", "float").as_bytes()).unwrap();
+    for p in &pts { writeln!(f, "{:.3} {:.3} {:.3} 1.0", p.0, p.1, p.2).unwrap(); }
+    let mut f = std::fs::File::create(d.join("d.ply")).unwrap();
+    f.write_all(hdr("binary_little_endian").as_bytes()).unwrap();
+    for p in &pts { for v in [p.0, p.1, p.2] { f.write_all(&v.to_le_bytes()).unwrap(); } f.write_all(&1.0f32.to_le_bytes()).unwrap(); }
+    for name in ["a.xyz", "b.csv", "d.ply"] {
+        convert::sniff(&d.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let out = d.join(format!("{name}.las"));
+        let c = convert::to_las(&d.join(name), &out).unwrap();
+        assert_eq!(c.points, 10_000, "{name}");
+        assert!(!c.reprojected);
+        check_plane_dem(&out);
+    }
+    // (c.ply stores float32 x/y: ~6 cm precision at 500 km, so only check it converts and counts)
+    assert_eq!(convert::to_las(&d.join("c.ply"), &d.join("c.las")).unwrap().points, 10_000);
+    // the CSV classification column survives: class-2 points => ground mode works without fallback
+    let out = d.join("b.csv.las");
+    let dem = build2(&out, &B2 { res: Some(1.0), verbose: false, ..Default::default() }).unwrap();
+    assert!(dem.valid_count() > 9000);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn bad_text_and_ply_files_are_rejected_with_a_reason() {
+    use std::io::Write;
+    let d = tmpdir("bad");
+    std::fs::write(d.join("words.txt"), "hello world\nthis is prose\nnot numbers at all\n".repeat(20)).unwrap();
+    assert!(convert::sniff(&d.join("words.txt")).unwrap_err().contains("numeric"));
+    std::fs::write(d.join("bin.xyz"), [0u8, 1, 2, 3, 0, 255].repeat(100)).unwrap();
+    assert!(convert::sniff(&d.join("bin.xyz")).unwrap_err().contains("binary"));
+    let mut f = std::fs::File::create(d.join("nz.ply")).unwrap();
+    f.write_all(b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nend_header\n1 2\n").unwrap();
+    assert!(convert::sniff(&d.join("nz.ply")).unwrap_err().contains("no z"));
+    std::fs::write(d.join("trunc.ply"), b"ply\nformat binary_little_endian 1.0\nelement vertex 100\nproperty float x\nproperty float y\nproperty float z\nend_header\n\x00\x00").unwrap();
+    assert!(convert::to_las(&d.join("trunc.ply"), &d.join("o.las")).is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn latlon_points_are_projected_to_utm_metres() {
+    use std::io::Write;
+    let d = tmpdir("geo");
+    let mut f = std::fs::File::create(d.join("ll.csv")).unwrap();
+    writeln!(f, "lon,lat,elevation").unwrap();
+    for (lon, lat) in [(-71.5, 42.4), (-71.49, 42.41), (-71.495, 42.405)] { writeln!(f, "{lon},{lat},250.5").unwrap(); }
+    let c = convert::to_las(&d.join("ll.csv"), &d.join("ll.las")).unwrap();
+    assert!(c.reprojected);
+    assert_eq!(c.epsg, Some(32619), "zone 19 north");
+    let mut r = std::fs::File::open(d.join("ll.las")).unwrap();
+    let (info, _) = lidar_engine::las::read_info(&mut r).unwrap();
+    assert_eq!(info.epsg, Some(32619));
+    // reference values from an independent implementation (scripts/geo.py)
+    assert!((info.min[0] - 294251.632).abs() < 0.01 && (info.min[1] - 4697217.094).abs() < 0.01, "{:?}", info.min);
+    assert!((info.max[0] - 295107.239).abs() < 0.01 && (info.max[1] - 4698303.376).abs() < 0.01, "{:?}", info.max);
+    // central meridian sanity: lon -69 is easting 500000 exactly
+    let u = lidar_engine::geo::Utm::new(19, true);
+    assert!((u.forward(10.0, -69.0).0 - 500000.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(d);
+}

@@ -395,12 +395,15 @@ fn month_jobs(sh: &Shared, user: &str) -> u32 {
 fn upload_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
     let b = read_json(req)?;
     let name = b["filename"].as_str().unwrap_or("").to_ascii_lowercase();
-    let ext: &'static str = if name.ends_with(".laz") {
-        "laz"
-    } else if name.ends_with(".las") {
-        "las"
-    } else {
-        return Err(err(415, "unsupported format: this server accepts .las and .laz point clouds (use the in-browser mode or export to LAZ for other formats)"));
+    let ext: &'static str = match name.rsplit_once('.').map(|(_, e)| e).unwrap_or("") {
+        "laz" => "laz",
+        "las" => "las",
+        "xyz" => "xyz",
+        "txt" => "txt",
+        "csv" => "csv",
+        "pts" => "pts",
+        "ply" => "ply",
+        _ => return Err(err(415, "unsupported format: accepted are .las .laz .xyz .txt .csv .pts and .ply point clouds (for E57 or others, export to LAZ first)")),
     };
     let size = b["size"].as_u64().ok_or_else(|| err(400, "size (bytes) required"))?;
     let cap = u.limits.max_input_bytes.min(HARD_MAX_INPUT_BYTES);
@@ -505,6 +508,23 @@ fn upload_complete(sh: &Shared, u: &AuthUser, id: &str) -> ApiResult {
         }
         x.dir.join(format!("input.{}", x.ext))
     };
+    // other formats: cheap content check here; the real conversion happens inside the sandboxed job
+    if !matches!(path.extension().and_then(|e| e.to_str()), Some("las" | "laz")) {
+        return match crate::convert::sniff(&path) {
+            Ok(()) => {
+                if let Some(x) = sh.uploads.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
+                    x.complete = true;
+                }
+                ok(json!({"id": id, "info": {"format": path.extension().and_then(|e| e.to_str()).unwrap_or("")}}))
+            }
+            Err(e) => {
+                if let Some(x) = sh.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+                    let _ = std::fs::remove_dir_all(x.dir);
+                }
+                Err(err(422, e))
+            }
+        };
+    }
     // verify from header bytes, never from the filename
     let verdict = (|| -> std::result::Result<Value, String> {
         let f = std::fs::File::open(&path).map_err(|_| "storage error".to_string())?;

@@ -77,7 +77,7 @@ $('go').onclick = async () => {
     }
     $('status').textContent = 'Checking file...';
     const done = await api('POST', `/api/uploads/${up.id}/complete`);
-    const i = done.info; $('status').textContent = `${i.points.toLocaleString()} points, LAS ${i.las_version}, format ${i.point_format}${i.compressed ? ' (LAZ)' : ''}. Queued...`;
+    const i = done.info; $('status').textContent = (i.points ? `${i.points.toLocaleString()} points, LAS ${i.las_version}, format ${i.point_format}${i.compressed ? ' (LAZ)' : ''}` : `${(i.format || '').toUpperCase()} file accepted`) + '. Queued...';
     const body = { upload: up.id, layers, detail: $('detail').value, contours: $('contours').checked, preview: +$('preview').value };
     if ($('interval').value) body.interval = +$('interval').value;
     if ($('zfactor').value) body.zfactor = +$('zfactor').value;

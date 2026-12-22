@@ -1,0 +1,23 @@
+{
+	servers {
+		timeouts {
+			read_header 10s
+			read_body   3m    # one upload chunk (8 MB) must arrive within this: slow-body (slowloris) protection
+			write       15m   # large PNG downloads
+			idle        2m
+		}
+	}
+}
+
+{$LIDAR_DOMAIN} {
+	encode zstd gzip
+	request_body {
+		max_size 17MB      # the app caps chunks at 16 MiB; nothing legitimate is bigger
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	# Caddy overwrites any client-supplied X-Forwarded-For, so the app can trust it (LIDAR_TRUST_PROXY=1)
+	reverse_proxy app:8080
+}

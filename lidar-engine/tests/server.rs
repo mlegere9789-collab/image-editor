@@ -497,3 +497,34 @@ fn stripe_webhook_upgrades_downgrades_and_rejects_forgeries() {
     assert_eq!(st.find("testlogin").unwrap().role, Role::Tester);
     assert_eq!(st.find("admin").unwrap().role, Role::Admin);
 }
+
+#[test]
+fn csv_xyz_and_ply_uploads_process_end_to_end_and_garbage_is_rejected() {
+    use std::io::Write;
+    let e = start(|_| {});
+    let t = e.login("alice");
+    // a 60 m x 60 m ramp as CSV (text), one point per metre
+    let csv = e.dir.join("ramp.csv");
+    let mut f = std::fs::File::create(&csv).unwrap();
+    writeln!(f, "x,y,z").unwrap();
+    for i in 0..60 { for j in 0..60 { writeln!(f, "{},{},{}", 300000 + i, 4600000 + j, 100.0 + 0.2 * i as f64).unwrap(); } }
+    drop(f);
+    let (c, v) = e.run_job(&t, &csv);
+    assert_eq!(c, 202, "{v}");
+    let done = e.wait(&t, v["id"].as_str().unwrap(), 60);
+    assert_eq!(done["state"], "done", "{done}");
+    let (_, l) = e.req("GET", &format!("/api/jobs/{}/links", v["id"].as_str().unwrap()), Some(&t), None);
+    let url = l["links"].as_array().unwrap().iter().find(|x| x["file"] == "hillshade.png").unwrap()["url"].as_str().unwrap().to_string();
+    let (code, _, body) = unwrap_resp(ureq::get(&format!("{}{url}", e.base)).call());
+    assert_eq!((code, &body[..4]), (200, &b"\x89PNG"[..]));
+    // prose named .csv is refused at upload-complete with a reason
+    let junk = e.dir.join("junk.csv");
+    std::fs::write(&junk, "name,city\nalice,paris\nbob,rome\n".repeat(30)).unwrap();
+    let (_, c, v) = e.upload(&t, &junk, 1 << 20);
+    assert_eq!(c, 422, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("numeric"));
+    // E57 is not accepted: the message says what to do instead
+    let (c, v) = e.req("POST", "/api/uploads", Some(&t), Some(json!({"filename": "scan.e57", "size": 1000})));
+    assert_eq!(c, 415);
+    assert!(v["error"].as_str().unwrap().contains("export to LAZ"));
+}
