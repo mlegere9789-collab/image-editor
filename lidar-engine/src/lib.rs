@@ -26,6 +26,8 @@ pub mod grids;
 #[cfg(feature = "native")]
 pub mod pngout;
 #[cfg(feature = "native")]
+pub mod server;
+#[cfg(feature = "native")]
 pub mod synth;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

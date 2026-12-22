@@ -45,6 +45,24 @@ enum AccountCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run the upload + job server (put it behind a TLS reverse proxy)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: String,
+        #[arg(long, default_value = "data/server")]
+        data: PathBuf,
+        #[arg(long, env = "LIDAR_ACCOUNTS", default_value = "data/accounts.json")]
+        accounts: PathBuf,
+        #[arg(long, default_value = "web")]
+        static_dir: PathBuf,
+        /// Trust X-Forwarded-For (only behind your own reverse proxy)
+        #[arg(long)]
+        trust_proxy: bool,
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+        #[arg(long, default_value_t = 7200)]
+        job_timeout_secs: u64,
+    },
     /// Manage accounts (hashes only are stored; plaintext is shown once)
     Accounts {
         #[arg(long, env = "LIDAR_ACCOUNTS", default_value = "data/accounts.json")]
@@ -108,6 +126,9 @@ enum Cmd {
         scale: Option<usize>,
         #[arg(long, default_value_t = 120_000_000)]
         max_pixels: usize,
+        /// Refuse grids bigger than this many cells (memory guard)
+        #[arg(long, default_value_t = 100_000_000)]
+        max_cells: usize,
         /// Save the ingested DEM for instant re-rendering
         #[arg(long)]
         cache: Option<PathBuf>,
@@ -133,11 +154,11 @@ fn mode(g: Ground) -> GroundMode {
     }
 }
 
-fn load_dem(input: &Path, res: Option<f64>, g: Ground, preview: usize) -> Result<Dem> {
+fn load_dem(input: &Path, res: Option<f64>, g: Ground, preview: usize, max_cells: usize) -> Result<Dem> {
     let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let t = Instant::now();
     let mut d = match ext.as_str() {
-        "las" | "laz" => build_from_las(input, &BuildOpts { res, mode: mode(g), preview_stride: preview, ..Default::default() })?,
+        "las" | "laz" => build_from_las(input, &BuildOpts { res, mode: mode(g), preview_stride: preview, max_cells, ..Default::default() })?,
         "tif" | "tiff" => grids::read_geotiff(input)?,
         "asc" => grids::read_asc(input)?,
         "ldem" => return grids::read_cache(input),
@@ -155,6 +176,18 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Gen { out, points, size_m, no_compress, format } => {
             synth::generate(&out, points, size_m, !no_compress, format)?;
+        }
+        Cmd::Serve { addr, data, accounts, static_dir, trust_proxy, workers, job_timeout_secs } => {
+            let mut cfg = lidar_engine::server::Config::new(data, accounts, static_dir, std::env::current_exe()?);
+            cfg.addr = addr;
+            cfg.trust_proxy = trust_proxy;
+            cfg.workers = workers;
+            cfg.job_timeout = std::time::Duration::from_secs(job_timeout_secs);
+            let srv = lidar_engine::server::start(cfg)?;
+            eprintln!("lidar server listening on http://{}  (Ctrl-C to stop)", srv.addr);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
         Cmd::Accounts { store, cmd } => {
             let mut st = if store.exists() { Store::load(&store)? } else { Store::default() };
@@ -231,15 +264,15 @@ fn main() -> Result<()> {
         }
         Cmd::Dem { input, out, res, ground } => {
             let t = Instant::now();
-            let d = load_dem(&input, res, ground, 1)?;
+            let d = load_dem(&input, res, ground, 1, 100_000_000)?;
             grids::write_cache(&out, &d)?;
             let (lo, hi) = d.z_range();
             eprintln!("  wrote {} ({}x{}, z {:.1}..{:.1}) total {:.2}s, peak RSS {:.0} MB", out.display(), d.w, d.h, lo, hi, t.elapsed().as_secs_f64(), rss_peak_mb());
         }
-        Cmd::Render { input, out_dir, layers: lstr, detail, res, ground, preview, contours, interval, scale, max_pixels, cache, zfactor } => {
+        Cmd::Render { input, out_dir, layers: lstr, detail, res, ground, preview, contours, interval, scale, max_pixels, max_cells, cache, zfactor } => {
             let t_all = Instant::now();
             std::fs::create_dir_all(&out_dir)?;
-            let dem = load_dem(&input, res, ground, preview)?;
+            let dem = load_dem(&input, res, ground, preview, max_cells)?;
             if let Some(c) = &cache {
                 grids::write_cache(c, &dem)?;
             }

@@ -76,6 +76,38 @@ the browser DEM with the native engine's DEM cell by cell:
 6-11 M points/s on 4 cores, about the same order as native, with no upload. Limits: grid capped at
 16M cells per worker budget, LAZ/LAS only so far, 8 workers max.
 
+## Server mode (upload + queue)
+
+```
+./target/release/lidar accounts init                      # creates admin + testlogin (passwords shown once)
+./target/release/lidar serve --addr 127.0.0.1:8080        # then open http://127.0.0.1:8080
+```
+`web/app.html` is the sign-in / upload / results page; `web/index.html` is the private in-browser mode.
+
+* **Auth:** bearer-token sessions; accounts re-checked on every request, so `accounts disable` (or the
+  admin API) logs someone out immediately. Login lockout (5 failures per IP+user, 20 per IP, 15 min).
+  Identical error for wrong password and unknown user.
+* **Uploads:** resumable, strictly sequential 8 MB chunks; size checked against the role's limit and the
+  10 GB hard cap before any bytes are accepted; file type verified from header bytes (a text file named
+  `.laz` is rejected); max 3 unfinished uploads per user; unfinished uploads expire after 24 h.
+* **Jobs:** priority queue (admin > tester > user, then FIFO). Free tier: 3 jobs/month, 1 GB, 16 Mpx,
+  24 h retention. Tester/admin: no job quota, still 10 GB / 120 Mpx hard caps; testers have no admin
+  rights. Failed, timed-out and cancelled jobs are refunded. Inputs are deleted as soon as the job ends.
+* **Isolation:** every job runs the engine as a separate process: own process group (killed whole on
+  cancel/timeout), CPU / address-space / file-size rlimits, wall-clock timeout, cleared environment, and
+  (best effort) a private empty network namespace. A malformed file can only crash its own job.
+* **Downloads:** HMAC-SHA256 signed links bound to job + file name, 15 minute expiry; nothing is browsable.
+  API responses are `no-store`; strict CSP, `nosniff`, no framing.
+* **Admin API:** list/create/disable/enable users, queue stats (testers get 403). Admins can't be created
+  or edited through the API.
+
+Deploy notes: bind to localhost and put Caddy/nginx in front for TLS, request timeouts and
+`--trust-proxy` (only then is `X-Forwarded-For` used for lockouts). Run as an unprivileged user with the
+data directory on a disk sized for ~2x your largest allowed upload x concurrent users. State other than
+usage counts is in memory and in `data/`: a restart clears queued jobs and in-flight uploads.
+Not built yet: self-service sign-up + email verification, payments, per-IP global rate limiting, server-side
+E57/PLY/XYZ conversion, a real ground filter.
+
 ## Known limitations / next steps
 * Ground = class 2, else lowest point per cell. No real ground filter (SMRF/CSF) yet.
 * Single grid in memory (default cap 100M cells); needs tiling for continent-scale extents.

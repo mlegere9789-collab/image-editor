@@ -19,7 +19,11 @@ default = ["native"]
 # multi-threaded (rayon). Off for the browser build, which uses one WASM instance per Web Worker.
 parallel = ["dep:rayon", "laz/parallel"]
 # everything that needs files, threads, PNG, accounts, CLI
-native = ["parallel", "dep:clap", "dep:png", "dep:tiff", "dep:argon2", "dep:getrandom", "dep:serde", "dep:serde_json"]
+native = ["parallel", "dep:tiny_http", "dep:hmac", "dep:sha2", "dep:libc", "dep:clap", "dep:png", "dep:tiff", "dep:argon2", "dep:getrandom", "dep:serde", "dep:serde_json"]
+tiny_http = ["dep:tiny_http"]
+hmac = ["dep:hmac"]
+sha2 = ["dep:sha2"]
+libc = ["dep:libc"]
 
 [dependencies]
 laz = { version = "0.14", default-features = false }
@@ -31,9 +35,16 @@ argon2 = { version = "0.5", optional = true }
 getrandom = { version = "0.3", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+tiny_http = { version = "0.12", optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+libc = { version = "0.2", optional = true }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = false
+
+[dev-dependencies]
+ureq = { version = "2", features = ["json"] }

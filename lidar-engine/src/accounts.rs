@@ -45,13 +45,13 @@ pub struct Limits {
     pub can_administer: bool,
 }
 
-pub const HARD_MAX_INPUT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const HARD_MAX_INPUT_BYTES: u64 = 10_000_000_000; // 10 GB (decimal), as advertised
 
 impl Role {
     pub fn limits(self) -> Limits {
         match self {
             // Free tier (see pricing plan): small, few jobs, short retention.
-            Role::User => Limits { jobs_per_month: Some(3), max_input_bytes: 1 << 30, max_output_pixels: 16_000_000, retention_hours: 24, max_concurrent_jobs: 1, can_administer: false },
+            Role::User => Limits { jobs_per_month: Some(3), max_input_bytes: 1_000_000_000, max_output_pixels: 16_000_000, retention_hours: 24, max_concurrent_jobs: 1, can_administer: false },
             // Trusted tester: no quota, no payment, but safety caps remain and no admin rights.
             Role::Tester => Limits { jobs_per_month: None, max_input_bytes: HARD_MAX_INPUT_BYTES, max_output_pixels: 120_000_000, retention_hours: 72, max_concurrent_jobs: 1, can_administer: false },
             Role::Admin => Limits { jobs_per_month: None, max_input_bytes: HARD_MAX_INPUT_BYTES, max_output_pixels: 120_000_000, retention_hours: 168, max_concurrent_jobs: 2, can_administer: true },
