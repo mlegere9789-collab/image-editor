@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>LiDAR to PNG: in your browser</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{font:15px system-ui,sans-serif;margin:0;background:#14181c;color:#e8eaed}
+ header{padding:16px 24px;border-bottom:1px solid #2a3138} h1{margin:0;font-size:20px}
+ .sub{color:#9aa5b1;margin-top:4px}
+ main{display:grid;grid-template-columns:320px 1fr;gap:20px;padding:20px 24px}
+ .panel{background:#1c2228;border:1px solid #2a3138;border-radius:8px;padding:14px}
+ #drop{border:2px dashed #3a4650;border-radius:8px;padding:26px;text-align:center;cursor:pointer}
+ #drop.over{border-color:#5aa9ff;background:#1b2733}
+ label{display:block;margin:10px 0 4px;color:#9aa5b1;font-size:13px}
+ select,input[type=number]{width:100%;padding:6px;background:#11161a;color:inherit;border:1px solid #2a3138;border-radius:5px}
+ button{padding:8px 12px;border:0;border-radius:6px;background:#2f7de1;color:#fff;font-weight:600;cursor:pointer;margin-top:12px;width:100%}
+ button:disabled{background:#33404c;cursor:not-allowed}
+ #status{margin-top:10px;color:#9aa5b1;font-size:13px;white-space:pre-wrap}
+ canvas{max-width:100%;background:#0e1114;border-radius:6px;image-rendering:auto}
+ .priv{color:#7fd48a;font-size:13px;margin-top:8px}
+</style></head><body>
+<header><h1>LiDAR to PNG</h1><div class="sub">Hillshade, slope, local relief, tinted elevation and contours, rendered on your own device.</div></header>
+<main>
+ <div class="panel">
+  <div id="drop">Drop a .las / .laz file here<br><small>or click to choose</small></div>
+  <input id="file" type="file" accept=".las,.laz" hidden>
+  <div class="priv">Your file never leaves this computer. Nothing is uploaded.</div>
+  <label>Layer</label>
+  <select id="layer"><option value="4">Tinted elevation + hillshade</option><option value="0">Hillshade</option><option value="1">Slope</option><option value="2">Local relief</option><option value="3">Tinted elevation</option><option value="5">Contours</option></select>
+  <label>Detail</label>
+  <select id="detail"><option value="1:1">Low (1 light, 1x)</option><option value="4:1" selected>Medium (4 lights, 1x)</option><option value="8:2">High (8 lights, 2x)</option><option value="16:3">Ultra (16 lights, 3x)</option></select>
+  <label><input id="contours" type="checkbox" checked> Contour lines</label>
+  <label>Contour interval (m, blank = auto)</label><input id="interval" type="number" step="0.1" min="0.1">
+  <label>Quick preview (decode every Nth chunk)</label><select id="preview"><option value="1">Off (full quality)</option><option value="5">5</option><option value="10">10</option><option value="20">20</option></select>
+  <button id="run" disabled>Process</button>
+  <button id="dl" disabled>Download PNG</button>
+  <div id="status">Choose a file to begin.</div>
+ </div>
+ <div><canvas id="cv" width="10" height="10"></canvas></div>
+</main>
+<script type="module">
+import { processFile } from './pipeline.js';
+const $ = (id) => document.getElementById(id);
+let file = null, session = null;
+const pick = (f) => { file = f; $('run').disabled = false; $('status').textContent = `${f.name}  (${(f.size/1e6).toFixed(1)} MB)`; };
+$('drop').onclick = () => $('file').click();
+$('file').onchange = (e) => e.target.files[0] && pick(e.target.files[0]);
+['dragover','dragenter'].forEach(t => $('drop').addEventListener(t, e => { e.preventDefault(); $('drop').classList.add('over'); }));
+['dragleave','drop'].forEach(t => $('drop').addEventListener(t, e => { e.preventDefault(); $('drop').classList.remove('over'); }));
+$('drop').addEventListener('drop', e => e.dataTransfer.files[0] && pick(e.dataTransfer.files[0]));
+function draw() {
+  if (!session) return;
+  const [az, sc] = $('detail').value.split(':').map(Number);
+  const t = performance.now();
+  const img = session.E.render(+$('layer').value, az, sc, $('contours').checked, parseFloat($('interval').value) || 0);
+  const cv = $('cv'); cv.width = img.width; cv.height = img.height; cv.getContext('2d').putImageData(img, 0, 0);
+  $('dl').disabled = false;
+  window.__render = { w: img.width, h: img.height, ms: performance.now() - t };
+}
+['layer','detail','contours','interval'].forEach(id => $(id).addEventListener('change', draw));
+$('run').onclick = async () => {
+  $('run').disabled = true; $('dl').disabled = true; window.__done = false; window.__error = null;
+  const q = new URLSearchParams(location.search);
+  try {
+    session = await processFile(file, { preview: +$('preview').value, res: q.get('res') ? +q.get('res') : 0, workers: q.get('workers') ? +q.get('workers') : 0, mode: q.get('mode') ? +q.get('mode') : 0 },
+      p => { $('status').textContent = `Reading... ${(100*p.points/p.total).toFixed(0)}%`; });
+    const t = session.timing;
+    $('status').textContent = `${session.points.toLocaleString()} points, ${session.workers} workers\n${session.grid.w} x ${session.grid.h} cells @ ${session.res} m, z ${session.zmin.toFixed(1)}..${session.zmax.toFixed(1)} m\nread+bin ${(t.binMs/1000).toFixed(2)}s, merge+fill ${(t.mergeFillMs/1000).toFixed(2)}s, total ${(t.totalMs/1000).toFixed(2)}s`;
+    draw();
+    window.__result = { points: session.points, w: session.grid.w, h: session.grid.h, res: session.res, mode: session.mode, voids: session.voids, zmin: session.zmin, zmax: session.zmax, timing: t, workers: session.workers };
+    window.__dem = () => Array.from(session.E.dem(session.grid.w, session.grid.h));
+  } catch (e) { $('status').textContent = 'Error: ' + e.message; window.__error = e.message; }
+  $('run').disabled = false; window.__done = true;
+};
+$('dl').onclick = () => $('cv').toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = (file.name.replace(/\.[^.]+$/, '') || 'lidar') + '.png'; a.click(); });
+</script></body></html>

@@ -8,15 +8,25 @@
 //! * Nothing here depends on threads-only features beyond rayon, and no GDAL/PROJ,
 //!   so the same code can later be built for WebAssembly.
 
-pub mod accounts;
+pub mod accum;
 pub mod contour;
-pub mod dem;
 pub mod fill;
-pub mod synth;
-pub mod grids;
 pub mod las;
 pub mod layers;
+pub mod par;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
+
+#[cfg(feature = "native")]
+pub mod accounts;
+#[cfg(feature = "native")]
+pub mod dem;
+#[cfg(feature = "native")]
+pub mod grids;
+#[cfg(feature = "native")]
 pub mod pngout;
+#[cfg(feature = "native")]
+pub mod synth;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

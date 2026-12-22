@@ -48,6 +48,34 @@ folders of tiles, CRS reprojection) is planned via a PDAL/GDAL fallback worker.
 multi-core box, not instant. **Needs confirmation on real data** (synthetic data has no sensor
 noise, so real files may decode slower or faster).
 
+## Browser build (WebAssembly): process files locally, nothing uploaded
+
+```
+rustup target add wasm32-unknown-unknown
+./build-wasm.sh                       # -> web/lidar_engine.wasm (265 KB)
+cd web && python3 -m http.server      # open http://localhost:8000
+```
+One WASM instance per Web Worker (no SharedArrayBuffer / threads build needed, so it also works in
+Safari). JS reads the header and chunk table with `File.slice()`, each worker reads and decodes only
+its own LAZ chunks, bins them into a private grid, and the main thread merges the grids, fills voids
+and renders to a canvas (PNG via `toBlob`). Layer / detail / contour changes re-render from the DEM
+in the page without re-reading the file. Supports LAZ v2, LAS 1.4 layered LAZ and uncompressed LAS.
+
+End-to-end test in headless Chromium (`node web/e2e.cjs <file> <native.ldem> "workers=4"`) compares
+the browser DEM with the native engine's DEM cell by cell:
+
+| File | Points | Browser time (4 workers) | Max difference vs native |
+|---|---|---|---|
+| LAZ 1.4 (format 6) | 20M | 1.8 s | 1.0 mm |
+| LAZ v2 (format 1) | 20M | 2.4 s | 1.0 mm |
+| uncompressed LAS | 5M | 0.3 s | 1.0 mm |
+| LAZ 1.4, 0.35 GB | 100M | 15.7 s | 1.0 mm |
+| LAZ 1.4, 1.33 GB | 400M | 37 s | 1.0 mm |
+
+(1 mm is the native engine's millimetre fixed-point quantisation.) Browser throughput is roughly
+6-11 M points/s on 4 cores, about the same order as native, with no upload. Limits: grid capped at
+16M cells per worker budget, LAZ/LAS only so far, 8 workers max.
+
 ## Known limitations / next steps
 * Ground = class 2, else lowest point per cell. No real ground filter (SMRF/CSF) yet.
 * Single grid in memory (default cap 100M cells); needs tiling for continent-scale extents.

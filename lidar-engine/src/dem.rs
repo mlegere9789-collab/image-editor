@@ -58,23 +58,7 @@ fn atomic_u64(v: Vec<u64>) -> Vec<AtomicU64> {
     unsafe { Vec::from_raw_parts(v.as_mut_ptr() as *mut AtomicU64, v.len(), v.capacity()) }
 }
 
-/// Pick a cell size from point density, snapped to a "nice" value, within a cell budget.
-pub fn auto_res(num_points: u64, w_m: f64, h_m: f64, max_cells: usize) -> f64 {
-    let area = (w_m * h_m).max(1.0);
-    let density = num_points as f64 / area; // pts per m^2, all returns
-    // want roughly >= 3 ground points per cell, assume ~40% of returns are ground
-    let ideal = (3.0 / (0.4 * density.max(1e-6))).sqrt();
-    let nice = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 90.0, 250.0, 1000.0];
-    let mut res = *nice.iter().find(|&&n| n >= ideal).unwrap_or(&1000.0);
-    let start = res;
-    for &n in nice.iter().filter(|&&n| n >= start) {
-        res = n;
-        if (w_m / n) * (h_m / n) <= max_cells as f64 {
-            break;
-        }
-    }
-    res
-}
+pub use crate::accum::auto_res;
 
 pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
     let t0 = Instant::now();

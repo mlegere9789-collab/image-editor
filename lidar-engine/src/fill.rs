@@ -1,6 +1,6 @@
 //! Void filling by push-pull (pyramid) interpolation. O(n), parallel, no triangulation.
 
-use rayon::prelude::*;
+use crate::par::*;
 
 /// Fill NaN cells in place. Returns the number of cells that were filled.
 pub fn push_pull(data: &mut [f32], w: usize, h: usize) -> usize {

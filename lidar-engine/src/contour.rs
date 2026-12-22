@@ -1,7 +1,7 @@
 //! Contours: parallel marching squares -> line segments -> anti-aliased drawing.
 
 use crate::Image;
-use rayon::prelude::*;
+use crate::par::*;
 
 #[derive(Clone, Copy)]
 pub struct Seg {

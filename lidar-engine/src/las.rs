@@ -2,8 +2,12 @@
 //! raw point records. Handles LAS 1.0-1.4, point formats 0-10, LAZ via the `laz` crate.
 
 use crate::Result;
+#[cfg(feature = "native")]
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+#[cfg(feature = "native")]
+use std::io::BufReader;
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(feature = "native")]
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -146,10 +150,48 @@ pub fn xyz(rec: &[u8], info: &LasInfo) -> (f64, f64, f64) {
     (x, y, z)
 }
 
+/// Decode only what DEM building needs (X/Y/Z/class/returns); skips intensity, GPS time, RGB...
+/// on layered (LAS 1.4) LAZ. No effect on LAZ v2.
+pub fn fast_selection() -> laz::DecompressionSelection {
+    laz::DecompressionSelection::xy_returns_channel().decompress_z().decompress_classification()
+}
+
+/// (compressed byte count, point count) for every chunk, from a parsed chunk table.
+pub fn chunk_entries(table: &laz::laszip::ChunkTable, vlr: &laz::LazVlr, num_points: u64) -> Vec<(u64, u64)> {
+    let cs = vlr.chunk_size() as u64;
+    let mut left = num_points;
+    let mut out = Vec::with_capacity(table.len());
+    for e in table.as_ref() {
+        // fixed-size tables don't carry a trustworthy count for the last chunk
+        let pts = if vlr.uses_variable_size_chunks() { e.point_count } else { cs.min(left) };
+        out.push((e.byte_count, pts));
+        left = left.saturating_sub(pts);
+    }
+    out
+}
+
+/// Decode ONE LAZ chunk from its compressed bytes into `dst` (pts * record_len bytes).
+/// Pure function over byte slices: used by the native reader (after `pread`) and by the
+/// browser build (after `File.slice(...).arrayBuffer()`).
+pub fn decode_chunk(vlr: &laz::LazVlr, sel: laz::DecompressionSelection, chunk: &[u8], pts: u64, dst: &mut [u8]) -> Result<()> {
+    // Build a tiny self-contained LAZ stream: [u64 offset to table][chunk bytes][1-entry chunk table]
+    let bytes = chunk.len() as u64;
+    let mut cbuf = Vec::with_capacity(8 + chunk.len() + 64);
+    cbuf.extend_from_slice(&(8 + bytes).to_le_bytes());
+    cbuf.extend_from_slice(chunk);
+    let mut t = laz::laszip::ChunkTable::with_capacity(1);
+    t.push(laz::laszip::ChunkTableEntry { point_count: pts, byte_count: bytes });
+    t.write_to(&mut cbuf, vlr)?;
+    let mut d = laz::LasZipDecompressor::selective(std::io::Cursor::new(&cbuf[..]), vlr.clone(), sel)?;
+    d.decompress_many(dst)?;
+    Ok(())
+}
+
 /// Random-access, parallel LAZ chunk decoder. Each LAZ chunk is an independent
 /// arithmetic-coded stream, so any subset of chunks can be decoded on any thread.
 /// This is what makes strided "instant preview" sampling and (later) HTTP-range /
 /// browser `File.slice` streaming possible.
+#[cfg(feature = "native")]
 pub struct ChunkIndex {
     vlr: laz::LazVlr,
     sel: laz::DecompressionSelection,
@@ -159,27 +201,20 @@ pub struct ChunkIndex {
     rec_len: usize,
 }
 
+#[cfg(feature = "native")]
 impl ChunkIndex {
     pub fn open(path: &Path, info: &LasInfo, vlr: laz::LazVlr, fast: bool) -> Result<Self> {
         let mut f = File::open(path)?;
         f.seek(SeekFrom::Start(info.data_offset))?;
         let table = laz::laszip::ChunkTable::read_from(&mut f, &vlr)?;
         let start = f.stream_position()?;
-        let cs = vlr.chunk_size() as u64;
         let mut chunks = Vec::with_capacity(table.len());
-        let (mut off, mut left) = (start, info.num_points);
-        for e in table.as_ref() {
-            // fixed-size tables don't carry a trustworthy count for the last chunk
-            let pts = if vlr.uses_variable_size_chunks() { e.point_count } else { cs.min(left) };
-            chunks.push((off, e.byte_count, pts));
-            off += e.byte_count;
-            left = left.saturating_sub(pts);
+        let mut off = start;
+        for (bytes, pts) in chunk_entries(&table, &vlr, info.num_points) {
+            chunks.push((off, bytes, pts));
+            off += bytes;
         }
-        let sel = if fast {
-            laz::DecompressionSelection::xy_returns_channel().decompress_z().decompress_classification()
-        } else {
-            laz::DecompressionSelection::all()
-        };
+        let sel = if fast { fast_selection() } else { laz::DecompressionSelection::all() };
         Ok(ChunkIndex { vlr, sel, file: f, chunks, rec_len: info.record_len })
     }
 
@@ -209,29 +244,23 @@ impl ChunkIndex {
         }
         ids.par_iter().zip(slices.into_par_iter()).try_for_each(|(&i, dst)| -> Result<()> {
             let (off, bytes, pts) = self.chunks[i];
-            // Build a tiny self-contained LAZ stream for this one chunk:
-            // [u64 offset to table][chunk bytes][1-entry chunk table]
-            let mut cbuf = Vec::with_capacity(8 + bytes as usize + 64);
-            cbuf.extend_from_slice(&(8 + bytes).to_le_bytes());
-            cbuf.resize(8 + bytes as usize, 0);
-            self.read_at(&mut cbuf[8..], off)?;
-            let mut t = laz::laszip::ChunkTable::with_capacity(1);
-            t.push(laz::laszip::ChunkTableEntry { point_count: pts, byte_count: bytes });
-            t.write_to(&mut cbuf, &self.vlr)?;
-            let mut d = laz::LasZipDecompressor::selective(std::io::Cursor::new(&cbuf[..]), self.vlr.clone(), self.sel)?;
-            d.decompress_many(dst)?;
+            let mut cbuf = vec![0u8; bytes as usize];
+            self.read_at(&mut cbuf, off)?;
+            decode_chunk(&self.vlr, self.sel, &cbuf, pts, dst)?;
             Ok(())
         })?;
         Ok(total as usize)
     }
 }
 
+#[cfg(feature = "native")]
 enum Source {
     Raw(BufReader<File>),
     Laz(ChunkIndex),
 }
 
 /// Streaming reader: hands out batches of raw point records.
+#[cfg(feature = "native")]
 pub struct PointReader {
     pub info: LasInfo,
     src: Source,
@@ -240,6 +269,7 @@ pub struct PointReader {
     stride: usize,
 }
 
+#[cfg(feature = "native")]
 impl PointReader {
     /// `fast`: for layered LAZ (point formats 6+) skip decoding attributes we never use
     /// (intensity, GPS time, RGB, scan angle...). No effect on LAZ v2 / plain LAS.

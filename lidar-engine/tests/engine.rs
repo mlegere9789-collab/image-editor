@@ -192,3 +192,12 @@ fn store_roundtrips_and_rejects_bad_usernames() {
     assert!(back.authenticate("admin", &pw).is_some());
     let _ = std::fs::remove_file(p);
 }
+
+#[test]
+fn auto_res_respects_cell_budget_including_border_cells() {
+    // 4 km square at 1 m would be 4001 x 4001 = 16,008,001 cells: over a 16M budget, so it must step up
+    let r = lidar_engine::accum::auto_res(400_000_000, 4000.0, 4000.0, 16_000_000);
+    assert!(r >= 2.0, "res {r}");
+    let cells = (4000.0 / r + 1.0) * (4000.0 / r + 1.0);
+    assert!(cells <= 16_000_000.0);
+}

@@ -2,7 +2,7 @@
 //! local relief model, hypsometric tint. All parallel over rows.
 
 use crate::{Dem, Image};
-use rayon::prelude::*;
+use crate::par::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
