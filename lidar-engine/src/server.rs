@@ -63,6 +63,8 @@ pub struct Config {
     pub mail_command: Option<String>,
     /// Also write every outgoing email to data/outbox (development / audit).
     pub write_outbox: bool,
+    /// One stderr line per request: `ip METHOD /path status ms` (no query string, no tokens)
+    pub log_requests: bool,
 }
 
 impl Config {
@@ -74,7 +76,7 @@ impl Config {
             session_ttl: Duration::from_secs(12 * 3600), max_chunk: 16 << 20,
             total_storage_budget: 200 << 30, lockout_after: 5, lockout_for: Duration::from_secs(900),
             keep_inputs: false, upload_ttl: Duration::from_secs(24 * 3600), cleanup_every: Duration::from_secs(30),
-            public_signup: false, base_url: "http://127.0.0.1:8080".into(), stripe_webhook_secret: None, payment_link: None, mail_command: None, write_outbox: true,
+            public_signup: false, base_url: "http://127.0.0.1:8080".into(), stripe_webhook_secret: None, payment_link: None, mail_command: None, write_outbox: true, log_requests: true,
         }
     }
 }
@@ -639,13 +641,15 @@ fn job_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
         return Err(err(500, "storage error"));
     }
     let big = matches!(u.role, Role::Tester | Role::Admin | Role::Pro);
-    jobs.insert(id.clone(), Job {
+    let job = Job {
         owner: u.name.clone(), upload: uid.to_string(), dir,
         params: JobParams { zfactor, layers, detail, contours, interval, preview, res },
         state: JobState::Queued, created: Instant::now(), created_unix: now_unix(), finished: None, expires: None,
         outputs: vec![], error: None, stage: "queued".into(), pid: None, priority: priority(u.role), month_key: mk,
         max_pixels: u.limits.max_output_pixels, max_cells: if big { 64_000_000 } else { 16_000_000 },
-    });
+    };
+    write_meta(&job, &id);
+    jobs.insert(id.clone(), job);
     drop(jobs);
     sh.queue.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
     sh.cv.notify_one();
@@ -728,6 +732,64 @@ fn download(sh: &Shared, id: &str, file: &str, q: &str) -> ApiResult {
     h.push(hdr("Content-Type", ctype));
     h.push(hdr("Content-Disposition", &format!("attachment; filename=\"{file}\"")));
     Ok(Response::new(StatusCode(200), h, Box::new(f) as Box<dyn Read + Send>, Some(n), None))
+}
+
+// ---------------------------------------------------------------------------- persistence across restarts
+
+fn write_meta(j: &Job, id: &str) {
+    let rem = j.expires.map(|e| e.saturating_duration_since(Instant::now()).as_secs());
+    let v = json!({"id": id, "owner": j.owner, "state": j.state.name(), "outputs": j.outputs, "error": j.error,
+        "created_unix": j.created_unix, "expires_unix": rem.map(|r| now_unix() + r), "month_key": j.month_key,
+        "params": {"layers": j.params.layers, "detail": j.params.detail, "contours": j.params.contours, "interval": j.params.interval,
+                   "preview": j.params.preview, "res": j.params.res, "zfactor": j.params.zfactor},
+        "priority": j.priority, "max_pixels": j.max_pixels, "max_cells": j.max_cells});
+    let tmp = j.dir.join("meta.json.tmp");
+    if std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, j.dir.join("meta.json"));
+    }
+}
+
+/// Reload finished jobs after a restart; anything that was queued/running is failed and its quota refunded.
+fn restore_jobs(cfg: &Config, usage: &mut HashMap<String, u32>) -> HashMap<String, Job> {
+    let mut out = HashMap::new();
+    let Ok(rd) = std::fs::read_dir(cfg.data_dir.join("jobs")) else { return out };
+    for e in rd.flatten() {
+        let dir = e.path();
+        let meta: Option<Value> = std::fs::read(dir.join("meta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let Some(m) = meta else {
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        };
+        let id = m["id"].as_str().unwrap_or("").to_string();
+        let owner = m["owner"].as_str().unwrap_or("").to_string();
+        let month = m["month_key"].as_str().unwrap_or("").to_string();
+        let state = m["state"].as_str().unwrap_or("");
+        let expires = m["expires_unix"].as_u64();
+        if state == "done" && expires.map(|x| x > now_unix()).unwrap_or(false) && valid_id(&id) {
+            let p = &m["params"];
+            out.insert(id.clone(), Job {
+                owner, upload: String::new(), dir, state: JobState::Done, created: Instant::now(), created_unix: m["created_unix"].as_u64().unwrap_or(0),
+                finished: Some(Instant::now()), expires: Some(Instant::now() + Duration::from_secs(expires.unwrap() - now_unix())),
+                outputs: m["outputs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                error: None, stage: "done".into(), pid: None, priority: m["priority"].as_u64().unwrap_or(0) as u8, month_key: month,
+                max_pixels: m["max_pixels"].as_u64().unwrap_or(0) as usize, max_cells: m["max_cells"].as_u64().unwrap_or(0) as usize,
+                params: JobParams {
+                    zfactor: p["zfactor"].as_f64().map(|v| v as f32), layers: p["layers"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                    detail: p["detail"].as_str().unwrap_or("medium").into(), contours: p["contours"].as_bool().unwrap_or(false),
+                    interval: p["interval"].as_f64().map(|v| v as f32), preview: p["preview"].as_u64().unwrap_or(1) as usize, res: p["res"].as_f64(),
+                },
+            });
+        } else {
+            if matches!(state, "queued" | "running") {
+                // interrupted by the restart: never delivered, so don't charge for it
+                if let Some(c) = usage.get_mut(&format!("{owner}|{month}")) {
+                    *c = c.saturating_sub(1);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------- worker
@@ -908,6 +970,7 @@ fn finish_job(sh: &Shared, id: &str, state: JobState, error: Option<String>, out
             j.finished = Some(Instant::now());
             j.expires = Some(Instant::now() + Duration::from_secs(retention as u64 * 3600));
             j.stage = state.name().into();
+            write_meta(j, id);
         }
     }
     // failed / cancelled jobs don't cost the user a quota unit
@@ -1320,12 +1383,17 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
 
 fn handle(sh: &Arc<Shared>, mut req: Request) {
     let ip = client_ip(sh, &req);
+    let t0 = Instant::now();
+    let (method, path) = (req.method().to_string(), req.url().split('?').next().unwrap_or("").to_string());
     // a bug in one request must not take the worker thread (or, via a poisoned lock, the whole server) down with it
     let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(sh, &mut req, &ip))) {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => err_resp(e),
         Err(_) => err_resp(err(500, "internal error")),
     };
+    if sh.cfg.log_requests {
+        eprintln!("{} {} {} {} {}ms", ip, method, path, resp.status_code().0, t0.elapsed().as_millis());
+    }
     let _ = req.respond(resp);
 }
 
@@ -1352,12 +1420,10 @@ impl RunningServer {
 }
 
 pub fn start(cfg: Config) -> Result<RunningServer> {
-    for d in ["uploads", "jobs"] {
-        let p = cfg.data_dir.join(d);
-        // leftovers from a previous run are not tracked after a restart: remove them
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p)?;
-    }
+    // unfinished uploads can't resume after a restart (the client restarts them); finished results survive
+    let _ = std::fs::remove_dir_all(cfg.data_dir.join("uploads"));
+    std::fs::create_dir_all(cfg.data_dir.join("uploads"))?;
+    std::fs::create_dir_all(cfg.data_dir.join("jobs"))?;
     let accounts = Store::load(&cfg.accounts_path).map_err(|e| format!("cannot read accounts file {}: {e} (run `lidar accounts init` first)", cfg.accounts_path.display()))?;
     let secret_path = cfg.data_dir.join("secret.key");
     let secret: [u8; 32] = match std::fs::read(&secret_path) {
@@ -1373,12 +1439,14 @@ pub fn start(cfg: Config) -> Result<RunningServer> {
             s
         }
     };
-    let usage: HashMap<String, u32> = std::fs::read(cfg.data_dir.join("usage.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut usage: HashMap<String, u32> = std::fs::read(cfg.data_dir.join("usage.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let restored = restore_jobs(&cfg, &mut usage);
+    let _ = std::fs::write(cfg.data_dir.join("usage.json"), serde_json::to_vec(&usage).unwrap_or_default());
     let server = Arc::new(Server::http(&cfg.addr).map_err(|e| format!("cannot bind {}: {e}", cfg.addr))?);
     let addr = server.server_addr().to_ip().ok_or("not an IP listener")?;
     let shared = Arc::new(Shared {
         cfg: cfg.clone(), accounts: RwLock::new(accounts), sessions: Mutex::new(HashMap::new()), uploads: Mutex::new(HashMap::new()),
-        jobs: Mutex::new(HashMap::new()), queue: Mutex::new(Vec::new()), cv: Condvar::new(), usage: Mutex::new(usage),
+        jobs: Mutex::new(restored), queue: Mutex::new(Vec::new()), cv: Condvar::new(), usage: Mutex::new(usage),
         fails: Mutex::new(HashMap::new()), buckets: Mutex::new(HashMap::new()), mail_seq: std::sync::atomic::AtomicU64::new(0), secret, stop: AtomicBool::new(false),
     });
     let mut threads = Vec::new();

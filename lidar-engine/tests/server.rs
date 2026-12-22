@@ -528,3 +528,36 @@ fn csv_xyz_and_ply_uploads_process_end_to_end_and_garbage_is_rejected() {
     assert_eq!(c, 415);
     assert!(v["error"].as_str().unwrap().contains("export to LAZ"));
 }
+
+#[test]
+fn restart_keeps_finished_results_and_refunds_interrupted_jobs() {
+    let mut e = start(|c| c.log_requests = false);
+    let t = e.login("alice");
+    let (c, v) = e.run_job(&t, &small());
+    assert_eq!(c, 202, "{v}");
+    let job = v["id"].as_str().unwrap().to_string();
+    assert_eq!(e.wait(&t, &job, 60)["state"], "done");
+    // second job: submit, then restart the server immediately (interrupted before it can finish)
+    let (_, v2) = e.run_job(&t, &small());
+    let job2 = v2["id"].as_str().unwrap().to_string();
+    assert_eq!(e.req("GET", "/api/me", Some(&t), None).1["jobs_this_month"], 2);
+    // restart on the same data dir and accounts
+    let cfg_dir = e.dir.clone();
+    e.srv.take().unwrap().shutdown();
+    let mut cfg = Config::new(cfg_dir.join("data"), cfg_dir.join("accounts.json"), PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web"), PathBuf::from(env!("CARGO_BIN_EXE_lidar")));
+    cfg.addr = "127.0.0.1:0".into();
+    cfg.log_requests = false;
+    let srv = server::start(cfg).unwrap();
+    e.base = format!("http://{}", srv.addr);
+    e.srv = Some(srv);
+    let t = e.login("alice"); // sessions do not survive a restart: sign in again
+    let (c, got) = e.req("GET", &format!("/api/jobs/{job}"), Some(&t), None);
+    assert_eq!((c, got["state"].as_str().unwrap()), (200, "done"), "finished job survives the restart: {got}");
+    let (_, l) = e.req("GET", &format!("/api/jobs/{job}/links"), Some(&t), None);
+    let url = l["links"].as_array().unwrap().iter().find(|x| x["file"] == "hillshade.png").unwrap()["url"].as_str().unwrap().to_string();
+    assert_eq!(unwrap_resp(ureq::get(&format!("{}{url}", e.base)).call()).0, 200, "its images are still downloadable");
+    // the interrupted job (if it had not finished) is gone and not charged; if it finished it is simply done
+    let (c2, j2) = e.req("GET", &format!("/api/jobs/{job2}"), Some(&t), None);
+    let used = e.req("GET", "/api/me", Some(&t), None).1["jobs_this_month"].as_u64().unwrap();
+    if c2 == 404 { assert_eq!(used, 1, "interrupted job refunded"); } else { assert_eq!(j2["state"], "done"); assert_eq!(used, 2); }
+}
