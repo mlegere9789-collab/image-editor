@@ -19,11 +19,12 @@ default = ["native"]
 # multi-threaded (rayon). Off for the browser build, which uses one WASM instance per Web Worker.
 parallel = ["dep:rayon", "laz/parallel"]
 # everything that needs files, threads, PNG, accounts, CLI
-native = ["parallel", "dep:tiny_http", "dep:hmac", "dep:sha2", "dep:libc", "dep:clap", "dep:png", "dep:tiff", "dep:argon2", "dep:getrandom", "dep:serde", "dep:serde_json"]
+native = ["parallel", "dep:e57", "dep:tiny_http", "dep:hmac", "dep:sha2", "dep:libc", "dep:clap", "dep:png", "dep:tiff", "dep:argon2", "dep:getrandom", "dep:serde", "dep:serde_json"]
 tiny_http = ["dep:tiny_http"]
 hmac = ["dep:hmac"]
 sha2 = ["dep:sha2"]
 libc = ["dep:libc"]
+e57 = ["dep:e57"]
 
 [dependencies]
 laz = { version = "0.14", default-features = false }
@@ -39,6 +40,7 @@ tiny_http = { version = "0.12", optional = true }
 hmac = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
 libc = { version = "0.2", optional = true }
+e57 = { version = "0.11.15", optional = true }
 
 [profile.release]
 opt-level = 3

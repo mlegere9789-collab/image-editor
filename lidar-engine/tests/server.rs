@@ -208,7 +208,7 @@ fn full_flow_upload_resume_job_signed_download() {
 fn upload_validation_rejects_wrong_type_size_and_fake_files() {
     let e = start(|_| {});
     let t = e.login("alice");
-    let (c, v) = e.req("POST", "/api/uploads", Some(&t), Some(json!({"filename": "scan.e57", "size": 1000})));
+    let (c, v) = e.req("POST", "/api/uploads", Some(&t), Some(json!({"filename": "scan.rcp", "size": 1000})));
     assert_eq!(c, 415, "{v}");
     let (c, v) = e.req("POST", "/api/uploads", Some(&t), Some(json!({"filename": "big.laz", "size": 5u64 << 30})));
     assert_eq!(c, 413, "free tier is capped at 1 GB: {v}");
@@ -523,8 +523,8 @@ fn csv_xyz_and_ply_uploads_process_end_to_end_and_garbage_is_rejected() {
     let (_, c, v) = e.upload(&t, &junk, 1 << 20);
     assert_eq!(c, 422, "{v}");
     assert!(v["error"].as_str().unwrap().contains("numeric"));
-    // E57 is not accepted: the message says what to do instead
-    let (c, v) = e.req("POST", "/api/uploads", Some(&t), Some(json!({"filename": "scan.e57", "size": 1000})));
+    // an unsupported format says what to do instead
+    let (c, v) = e.req("POST", "/api/uploads", Some(&t), Some(json!({"filename": "scan.rcp", "size": 1000})));
     assert_eq!(c, 415);
     assert!(v["error"].as_str().unwrap().contains("export to LAZ"));
 }

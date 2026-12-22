@@ -375,3 +375,50 @@ fn ground_filter_removes_buildings_and_canopy_from_unclassified_data() {
     assert!(!gm[35 * 80 + 35] && gm[10 * 80 + 10], "box flagged as object, plane kept");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn e57_files_convert_with_every_coordinate_encoding() {
+    // Stanford bunny stored three ways (double / float / int32 scaled): same cloud, different E57 encodings.
+    let d = tmpdir("e57");
+    let float_file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/bunnyFloat.e57");
+    convert::sniff(&float_file).unwrap();
+    let c = convert::to_las(&float_file, &d.join("f.las")).unwrap();
+    assert!(c.points > 10_000, "points {}", c.points);
+    let mut r = std::fs::File::open(d.join("f.las")).unwrap();
+    let (i, _) = lidar_engine::las::read_info(&mut r).unwrap();
+    assert_eq!(i.num_points, c.points);
+    let (w, h) = (i.max[0] - i.min[0], i.max[1] - i.min[1]);
+    assert!(!c.reprojected, "E57 is a local frame: never treated as lat/lon, even when the numbers are small");
+    assert!(w > 0.05 && w < 1.0 && h > 0.05 && h < 1.0, "bunny is ~0.15 m across, got {w} x {h}");
+    // optional extra encodings if the caller has them (LIDAR_E57_SAMPLES=dir with bunnyDouble.e57, bunnyInt32.e57)
+    if let Ok(dir) = std::env::var("LIDAR_E57_SAMPLES") {
+        for name in ["bunnyDouble.e57", "bunnyInt32.e57"] {
+            let cc = convert::to_las(&std::path::Path::new(&dir).join(name), &d.join(format!("{name}.las"))).unwrap();
+            assert_eq!(cc.points, c.points, "{name} has the same point count as the float file");
+        }
+    }
+    // garbage named .e57 is refused with a reason
+    std::fs::write(d.join("bad.e57"), b"not an e57 file at all").unwrap();
+    assert!(convert::sniff(&d.join("bad.e57")).unwrap_err().contains("E57"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn small_local_coordinates_are_not_mistaken_for_degrees() {
+    use std::io::Write;
+    let d = tmpdir("local");
+    // headerless xyz around the origin: looks like lon/lat numerically but nothing says it is
+    let mut f = std::fs::File::create(d.join("local.xyz")).unwrap();
+    for i in 0..50 { for j in 0..50 { writeln!(f, "{} {} {}", 10.0 + i as f64 * 0.1, 20.0 + j as f64 * 0.1, 5.0).unwrap(); } }
+    let c = convert::to_las(&d.join("local.xyz"), &d.join("l.las")).unwrap();
+    assert!(!c.reprojected, "no lon/lat header => left as is");
+    let mut r = std::fs::File::open(d.join("l.las")).unwrap();
+    let (i, _) = lidar_engine::las::read_info(&mut r).unwrap();
+    assert!((i.max[0] - i.min[0] - 4.9).abs() < 0.01, "extent preserved: {:?}", (i.min, i.max));
+    // a header that names lon/lat IS taken at its word
+    let mut f = std::fs::File::create(d.join("deg.csv")).unwrap();
+    writeln!(f, "longitude,latitude,z").unwrap();
+    writeln!(f, "10.0,50.0,1\n10.01,50.01,2").unwrap();
+    assert!(convert::to_las(&d.join("deg.csv"), &d.join("d.las")).unwrap().reprojected);
+    let _ = std::fs::remove_dir_all(d);
+}

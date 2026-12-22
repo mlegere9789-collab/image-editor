@@ -22,7 +22,7 @@
  table{width:100%;border-collapse:collapse;font-size:14px} td,th{padding:6px 8px;border-bottom:1px solid #2a3138;text-align:left}
  code{background:#11161a;padding:2px 6px;border-radius:4px}
 </style></head><body>
-<header><div><h1>LiDAR to PNG</h1><div class="sub">Upload a LAS, LAZ, XYZ, CSV or PLY point cloud (up to your plan's limit), get high-quality PNG maps back.</div></div>
+<header><div><h1>LiDAR to PNG</h1><div class="sub">Upload a LAS, LAZ, E57, XYZ, CSV or PLY point cloud (up to your plan's limit), get high-quality PNG maps back.</div></div>
  <div><a href="index.html">Process locally (private, no upload)</a> <span id="who" class="muted"></span> <button id="logout" class="ghost hidden">Sign out</button></div></header>
 <main>
  <section id="loginPanel" class="panel" style="max-width:380px">
@@ -47,7 +47,7 @@
   <div class="panel"><div id="limits" class="muted"></div><button id="upgrade" class="hidden" style="margin-top:8px">Upgrade to Pro</button></div>
   <div class="panel">
    <h3 style="margin-top:0">New job</h3>
-   <input id="file" type="file" accept=".las,.laz,.xyz,.txt,.csv,.pts,.ply">
+   <input id="file" type="file" accept=".las,.laz,.e57,.xyz,.txt,.csv,.pts,.ply">
    <div class="row">
     <div><label>Layers</label>
      <label><input type="checkbox" class="layer" value="tintshaded" checked>Tinted elevation + hillshade</label>

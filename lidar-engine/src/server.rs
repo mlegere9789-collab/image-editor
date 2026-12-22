@@ -405,7 +405,8 @@ fn upload_create(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
         "csv" => "csv",
         "pts" => "pts",
         "ply" => "ply",
-        _ => return Err(err(415, "unsupported format: accepted are .las .laz .xyz .txt .csv .pts and .ply point clouds (for E57 or others, export to LAZ first)")),
+        "e57" => "e57",
+        _ => return Err(err(415, "unsupported format: accepted are .las .laz .e57 .xyz .txt .csv .pts and .ply point clouds (for other formats, export to LAZ first)")),
     };
     let size = b["size"].as_u64().ok_or_else(|| err(400, "size (bytes) required"))?;
     let cap = u.limits.max_input_bytes.min(HARD_MAX_INPUT_BYTES);

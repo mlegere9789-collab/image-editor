@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub fn is_convertible(ext: &str) -> bool {
-    matches!(ext, "xyz" | "txt" | "csv" | "pts" | "ply")
+    matches!(ext, "xyz" | "txt" | "csv" | "pts" | "ply" | "e57")
 }
 
 pub struct Converted {
@@ -17,6 +17,38 @@ pub struct Converted {
     pub skipped: u64,
     pub epsg: Option<u32>,
     pub reprojected: bool,
+}
+
+/// True only if the FILE says its coordinates are degrees: a text header naming lon/lat columns, or PLY properties
+/// named lon/lat. Never guessed from the numbers (a local frame near the origin looks exactly like lon/lat).
+fn declares_geographic(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let lon = ["lon", "lng", "long", "longitude"];
+    let lat = ["lat", "latitude"];
+    let has = |names: &[String]| names.iter().any(|n| lon.contains(&n.as_str())) && names.iter().any(|n| lat.contains(&n.as_str()));
+    match ext.as_str() {
+        "ply" => {
+            let Ok(f) = File::open(path) else { return false };
+            let mut r = BufReader::new(f);
+            match read_ply_header(&mut r) {
+                Ok(h) => has(&h.props.iter().map(|(n, _)| n.to_ascii_lowercase()).collect::<Vec<_>>()),
+                Err(_) => false,
+            }
+        }
+        "e57" => false,
+        _ => {
+            let Ok(f) = File::open(path) else { return false };
+            for line in BufReader::new(f).lines().map_while(|l| l.ok()) {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
+                    continue;
+                }
+                let names: Vec<String> = split_fields(t).iter().map(|s| s.trim_matches('"').to_ascii_lowercase()).collect();
+                return names.first().map(|s| s.parse::<f64>().is_err()).unwrap_or(false) && has(&names);
+            }
+            false
+        }
+    }
 }
 
 /// One point: x, y, z, classification
@@ -238,14 +270,46 @@ fn for_each_ply(path: &Path, f: &mut dyn FnMut(Pt), skipped: &mut u64) -> Result
     Ok(())
 }
 
+/// ASTM E57 (terrestrial / mobile scanners): all point clouds in the file, scanner poses applied, spherical
+/// scans converted to Cartesian, invalid returns skipped. Parsing is done by the `e57` crate.
+fn for_each_e57(path: &Path, f: &mut dyn FnMut(Pt), skipped: &mut u64) -> Result<()> {
+    use e57::{CartesianCoordinate, E57Reader};
+    let mut r = E57Reader::from_file(path).map_err(|e| format!("not a readable E57 file: {e}"))?;
+    let clouds = r.pointclouds();
+    if clouds.is_empty() {
+        return Err("E57 file contains no point clouds".into());
+    }
+    for pc in clouds {
+        let it = r.pointcloud_simple(&pc).map_err(|e| format!("E57 point cloud unreadable: {e}"))?;
+        for p in it {
+            match p {
+                Ok(p) => match p.cartesian {
+                    CartesianCoordinate::Valid { x, y, z } if x.is_finite() && y.is_finite() && z.is_finite() => f((x, y, z, 0)),
+                    _ => *skipped += 1,
+                },
+                Err(_) => *skipped += 1,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn for_each(path: &Path, f: &mut dyn FnMut(Pt), skipped: &mut u64) -> Result<()> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if ext == "ply" { for_each_ply(path, f, skipped) } else { for_each_text(path, f, skipped) }
+    match ext.as_str() {
+        "ply" => for_each_ply(path, f, skipped),
+        "e57" => for_each_e57(path, f, skipped),
+        _ => for_each_text(path, f, skipped),
+    }
 }
 
 /// Cheap validation for uploads: parses the header / first lines only.
 pub fn sniff(path: &Path) -> std::result::Result<(), String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "e57" {
+        let r = e57::E57Reader::from_file(path).map_err(|e| format!("not a readable E57 file: {e}"))?;
+        return if r.pointclouds().is_empty() { Err("E57 file contains no point clouds".into()) } else { Ok(()) };
+    }
     if ext == "ply" {
         let mut r = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
         let h = read_ply_header(&mut r).map_err(|e| e.to_string())?;
@@ -330,7 +394,7 @@ pub fn to_las(input: &Path, output: &Path) -> Result<Converted> {
         return Err("no readable points in the file".into());
     }
     // geographic degrees? then project to the UTM zone of the centre
-    let geographic = lo[0] >= -180.0 && hi[0] <= 180.0 && lo[1] >= -90.0 && hi[1] <= 90.0 && (hi[0] - lo[0]) < 30.0 && (hi[1] - lo[1]) < 30.0 && (hi[0] - lo[0]) > 0.0;
+    let geographic = declares_geographic(input) && lo[0] >= -180.0 && hi[0] <= 180.0 && lo[1] >= -90.0 && hi[1] <= 90.0 && (hi[0] - lo[0]) < 30.0 && (hi[1] - lo[1]) < 30.0 && (hi[0] - lo[0]) > 0.0;
     let mut proj: Option<Utm> = None;
     let mut epsg = None;
     let (mut min, mut max) = (lo, hi);
