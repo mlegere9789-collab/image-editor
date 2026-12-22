@@ -62,6 +62,7 @@ Real LAS 1.4 / point format 6 data, 59.7M points in the full tile, 1.5 x 1.5 km.
 | Co-registration with the USGS DEM | exact (best shift 0, 0) |
 | Real LAZ size | 4.73 bytes/point -> a 10 GB LAZ is about 2.1 billion points |
 | Decode (real data), 1 / 2 / 4 threads | 3.6 / 6.5 / 14.1 M pts/s (3.9x on 4 cores) |
+| Chunk reader vs a third-party-written chunk table (1,195 chunks, fixed 50,000) | parsed correctly; 44.2M points decoded, 0 outside header bounds; 38.4M points identical to the independent sequential decode (0 mismatches) |
 | Full pipeline from real LAZ, 4 cores | 12.1 M pts/s; 41M points to 6 layers + contours in 4.7 s |
 
 USGS derives its DEM from the same class-2 points, so this validates decoding, coordinates and the

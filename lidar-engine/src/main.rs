@@ -111,6 +111,15 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Inspect a LAZ chunk table and decode the chunks fully present in the first `available` bytes,
+    /// optionally verifying every point against an independently decoded LAS (e.g. from `salvage`)
+    Chunks {
+        input: PathBuf,
+        #[arg(long)]
+        available: Option<u64>,
+        #[arg(long)]
+        verify: Option<PathBuf>,
+    },
     /// Decode-only throughput test (no binning)
     BenchDecode { input: PathBuf },
     /// Print LAS/LAZ header info
@@ -290,6 +299,64 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let n = lidar_engine::las::recompress(&input, &out)?;
             eprintln!("  wrote {} ({:.1} MB) in {:.1}s", out.display(), n as f64 / 1e6, t.elapsed().as_secs_f64());
+        }
+        Cmd::Chunks { input, available, verify } => {
+            let mut f = std::fs::File::open(&input)?;
+            let (info, vlr) = lidar_engine::las::read_info(&mut f)?;
+            let vlr = vlr.ok_or("not a LAZ file")?;
+            let var = vlr.uses_variable_size_chunks();
+            let csz = vlr.chunk_size();
+            let ci = lidar_engine::las::ChunkIndex::open(&input, &info, vlr, true)?;
+            let n = ci.chunks.len();
+            let (bmin, bmax) = ci.chunks.iter().fold((u64::MAX, 0), |a, c| (a.0.min(c.1), a.1.max(c.1)));
+            let (pmin, pmax) = ci.chunks.iter().fold((u64::MAX, 0), |a, c| (a.0.min(c.2), a.1.max(c.2)));
+            let total: u64 = ci.chunks.iter().map(|c| c.2).sum();
+            eprintln!("  {} chunks ({}), chunk_size {}, points/chunk {}..{} (sum {} vs header {}), bytes/chunk {}..{}", n, if var { "variable-size" } else { "fixed-size" }, csz, pmin, pmax, total, info.num_points, bmin, bmax);
+            let avail = available.unwrap_or(u64::MAX);
+            let ids: Vec<usize> = (0..n).filter(|&i| ci.chunks[i].0 + ci.chunks[i].1 <= avail).collect();
+            eprintln!("  {} chunks lie fully inside the first {} bytes", ids.len(), if avail == u64::MAX { "of the file".to_string() } else { avail.to_string() });
+            let mut ref_las = match &verify {
+                Some(p) => {
+                    let mut r = std::fs::File::open(p)?;
+                    let (ri, _) = lidar_engine::las::read_info(&mut r)?;
+                    use std::io::{Seek, SeekFrom};
+                    r.seek(SeekFrom::Start(ri.data_offset))?;
+                    Some((std::io::BufReader::with_capacity(8 << 20, r), ri))
+                }
+                None => None,
+            };
+            let lay = lidar_engine::las::Layout::for_format(info.point_format);
+            let (t, mut pts, mut bad, mut mismatched, mut checked, mut buf) = (Instant::now(), 0u64, 0u64, 0u64, 0u64, Vec::new());
+            for batch in ids.chunks(64) {
+                ci.decode(batch, &mut buf)?;
+                let rec = info.record_len;
+                for r in buf.chunks_exact(rec) {
+                    let (x, y, z) = lidar_engine::las::xyz(r, &info);
+                    let eps = 1.0;
+                    if x < info.min[0] - eps || x > info.max[0] + eps || y < info.min[1] - eps || y > info.max[1] + eps || z < info.min[2] - eps || z > info.max[2] + eps {
+                        bad += 1;
+                    }
+                }
+                pts += (buf.len() / rec) as u64;
+                if let Some((rd, ri)) = ref_las.as_mut() {
+                    use std::io::Read;
+                    let mut refb = vec![0u8; buf.len()];
+                    if rd.read_exact(&mut refb).is_ok() {
+                        for (a, b) in buf.chunks_exact(rec).zip(refb.chunks_exact(ri.record_len)) {
+                            checked += 1;
+                            // selective decode only fills x, y, z, return info and class (not intensity, flags, gps time...)
+                            if a[..12] != b[..12] || lay.returns(a) != lay.returns(b) || lay.class(a) != lay.class(b) {
+                                mismatched += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let s = t.elapsed().as_secs_f64();
+            eprintln!("  decoded {} points in {:.2}s ({:.1} M pts/s); points outside header bounds: {}", pts, s, pts as f64 / 1e6 / s, bad);
+            if verify.is_some() {
+                eprintln!("  verified {} points against the independent sequential decode: {} mismatches", checked, mismatched);
+            }
         }
         Cmd::BenchDecode { input } => {
             let mut r = lidar_engine::las::PointReader::open(&input, !std::env::var("FULL_DECODE").is_ok())?;
