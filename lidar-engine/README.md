@@ -196,10 +196,13 @@ Not built yet: self-service sign-up + email verification, payments, per-IP globa
 E57/PLY/XYZ conversion, a real ground filter.
 
 ## Load test (real server binary, 4 cores)
+**Larger run:** 60 users calling the API continuously (76,600 requests in 61 s = 1,248/s) while 4 users repeatedly uploaded
+80 MB files and ran jobs (16 jobs): 0 errors, p50 2.1 ms / p95 19.8 ms / p99 35.9 ms, all 16 jobs done (slowest
+end-to-end 15.7 s, queued behind others), server memory flat (616 -> 617 MB). **Smaller first run:**
 12 users calling the API continuously (~380 req/s) while 4 users each uploaded an 80 MB LAZ and ran a job:
 0 errors, API latency p50 0.8 ms / p95 3.7 ms / p99 8.8 ms, each upload took 0.3 s, jobs ran in order (~3 s each),
 all inputs deleted afterwards. Pushing one user past 60 requests/s correctly yields 429s. (A 1,900 req/s burst
-from 12 users had p99 27 ms.) Not tested: more than 12 users, WAN-speed uploads, multi-day soak.
+from 12 users had p99 27 ms.) Not tested: hundreds of users, WAN-speed uploads, multi-day soak.
 
 ## Known limitations / next steps
 * Ground = class 2. Unclassified data (or `--ground filtered`) uses lowest-point-per-cell followed by a
