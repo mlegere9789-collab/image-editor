@@ -158,6 +158,14 @@ the browser DEM with the native engine's DEM cell by cell:
   deletion of unverified accounts after 48 h. Loose limit on attempts (30/h/IP) so typos don't lock anyone out;
   strict budget (3/h/IP, 200/h overall) on anything that sends mail. A sign-up with an already-registered address
   returns the same response and mails the owner instead (no account enumeration, no mail-bombing).
+* Forgot / reset / change password and account deletion: `POST /api/password/forgot` always answers the same way
+  (no account enumeration) and mails a link that is bound to the current password hash, so it works **once** and dies
+  with any password change; it expires in 1 hour; mail is budgeted 3/h per recipient, 3/h per IP, 200/h overall. A reset
+  signs out all of that user's sessions. `POST /api/password/change` needs the current password and signs out the user's
+  other sessions. `DELETE /api/account` (password-confirmed; refused while a job/upload is running, for Pro until the
+  subscription is cancelled, and for admin/tester accounts) erases the account, uploads and results. Admin passwords are
+  rotated from the CLI (`lidar accounts rotate`), and the shared tester password only by the admin. Covered by server
+  tests and a browser test (`web/e2e-account.cjs`).
 * Mail: every message is written to `data/outbox/`; set `--mail-command "sendmail -t"` (or any program that
   reads a full message on stdin) to actually deliver it.
 * **Pro plan:** 10 GB files, 50 jobs/month, 64 Mpx, 30 day retention, queue priority over free. Create a Stripe
@@ -196,8 +204,8 @@ Deploy notes: bind to localhost and put Caddy/nginx in front for TLS, request ti
 `--trust-proxy` (only then is `X-Forwarded-For` used for lockouts). Run as an unprivileged user with the
 data directory on a disk sized for ~2x your largest allowed upload x concurrent users. State other than
 usage counts is in memory and in `data/`: a restart clears queued jobs and in-flight uploads.
-Not built yet: self-service sign-up + email verification, payments, per-IP global rate limiting, server-side
-E57/PLY/XYZ conversion, a real ground filter.
+Not built / not verified live: Stripe and SMTP against real accounts (only simulated: signature-verified webhook tests
+and the outbox), per-user storage quotas beyond the per-job and retention limits, 2FA, and OAuth/social login.
 
 ## Robustness against malicious / corrupt uploads
 The server accepts untrusted files, so the engine was fuzzed: ~4,600 randomly corrupted files (truncations, bit flips,

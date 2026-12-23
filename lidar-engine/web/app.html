@@ -31,6 +31,19 @@
   <label>Password</label><input id="p" type="password" autocomplete="current-password">
   <button id="loginBtn">Sign in</button><div id="loginErr" class="err"></div>
   <div id="signupToggle" class="hidden" style="margin-top:14px"><a href="#" id="showSignup">Create a free account</a></div>
+  <div style="margin-top:8px"><a href="#" id="showForgot">Forgot your password?</a></div>
+ </section>
+ <section id="forgotPanel" class="panel hidden" style="max-width:380px">
+  <h3 style="margin-top:0">Reset your password</h3>
+  <label>Account email</label><input id="fg_email" type="text" autocomplete="email">
+  <button id="forgotBtn">Email me a reset link</button> <button id="forgotBack" class="ghost">Back</button>
+  <div id="forgotMsg" class="err"></div>
+ </section>
+ <section id="resetPanel" class="panel hidden" style="max-width:380px">
+  <h3 style="margin-top:0">Choose a new password</h3>
+  <label>New password (12+ characters)</label><input id="rs_pw" type="password" autocomplete="new-password">
+  <button id="resetBtn">Set password</button>
+  <div id="resetMsg" class="err"></div>
  </section>
  <section id="signupPanel" class="panel hidden" style="max-width:380px">
   <h3 style="margin-top:0">Create a free account</h3>
@@ -68,6 +81,16 @@
    <div id="results" class="grid"></div>
   </div>
   <div class="panel"><h3 style="margin-top:0">Recent jobs</h3><div id="jobs" class="muted">None yet.</div></div>
+  <details id="acctPanel" class="panel"><summary>Account</summary>
+   <h4>Change password</h4>
+   <label>Current password</label><input id="cp_cur" type="password" autocomplete="current-password">
+   <label>New password (12+ characters)</label><input id="cp_new" type="password" autocomplete="new-password">
+   <button id="cpBtn" class="ghost">Change password</button><div id="cpMsg" class="err"></div>
+   <h4>Delete account</h4>
+   <div class="muted">Permanently deletes your account, uploads and results. Cannot be undone.</div>
+   <label>Confirm with your password</label><input id="da_pw" type="password" autocomplete="current-password">
+   <button id="daBtn" class="danger">Delete my account</button><div id="daMsg" class="err"></div>
+  </details>
   <div id="adminPanel" class="panel hidden"><h3 style="margin-top:0">Admin</h3>
    <div id="stats" class="muted"></div>
    <table id="users"></table>

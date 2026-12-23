@@ -1203,6 +1203,132 @@ fn verify_email(sh: &Shared, q: &str, ip: &str) -> ApiResult {
     ok(json!({"verified": true, "username": user}))
 }
 
+// ---------------------------------------------------------------------------- password reset / change, account deletion
+
+fn bearer(req: &Request) -> Option<String> {
+    req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().trim_start_matches("Bearer ").trim().to_string())
+}
+/// Reset links are bound to the CURRENT password hash, so they work exactly once (any password change invalidates them).
+fn reset_token(sh: &Shared, user: &str, exp: u64, pw_hash: &str) -> String {
+    let mut m = Hmac::<Sha256>::new_from_slice(&sh.secret).unwrap();
+    m.update(format!("reset|{user}|{exp}|{pw_hash}").as_bytes());
+    m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+fn resettable(a: &crate::accounts::Account) -> bool {
+    a.verified && !a.disabled && matches!(a.role, Role::User | Role::Pro)
+}
+
+fn password_forgot(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
+    rate(sh, format!("forgot_try|{ip}"), 20.0, 20.0 / 3600.0)?;
+    let b = read_json(req)?;
+    let generic = || Ok(json_resp(202, json!({"message": "if that address has an account, a reset link is on its way"})));
+    let Ok(email) = crate::accounts::normalize_email(b["email"].as_str().unwrap_or("")) else { return generic() };
+    // budgets are spent whether or not the address exists, so the response never reveals which addresses are registered,
+    // and nobody can mail-bomb a victim (3 per hour per recipient, 3 per hour per IP, 200 per hour overall)
+    rate(sh, format!("forgot_ip|{ip}"), 3.0, 3.0 / 3600.0)?;
+    rate(sh, format!("forgot_to|{email}"), 3.0, 3.0 / 3600.0)?;
+    rate(sh, "forgot_all".into(), 200.0, 200.0 / 3600.0)?;
+    let found = sh.accounts.read().unwrap_or_else(|e| e.into_inner()).find_by_email(&email).filter(|a| resettable(a)).map(|a| (a.username.clone(), a.password_hash.clone()));
+    if let Some((user, ph)) = found {
+        let exp = now_unix() + 3600;
+        let link = format!("{}/app.html?reset={user}.{exp}.{}", sh.cfg.base_url.trim_end_matches('/'), reset_token(sh, &user, exp, &ph));
+        send_mail(sh, &email, "Reset your LiDAR to PNG password", &format!("Hello {user},\n\nSomeone asked to reset the password for this account. Use this link within 1 hour (it works once):\n{link}\n\nIf this was not you, ignore this message; your password has not changed."));
+    }
+    generic()
+}
+
+fn password_reset(sh: &Shared, req: &mut Request, ip: &str) -> ApiResult {
+    rate(sh, format!("reset|{ip}"), 20.0, 20.0 / 600.0)?;
+    let b = read_json(req)?;
+    let tok = b["token"].as_str().unwrap_or("").to_string();
+    let password = b["password"].as_str().unwrap_or("").to_string();
+    let bad = || err(400, "this reset link is invalid, already used, or has expired");
+    let parts: Vec<&str> = tok.split('.').collect();
+    let [user, exp, sig] = parts.as_slice() else { return Err(bad()) };
+    let exp: u64 = exp.parse().map_err(|_| bad())?;
+    if exp < now_unix() {
+        return Err(bad());
+    }
+    let check = |acc: &Store| -> std::result::Result<String, ApiErr> {
+        let a = acc.find(user).filter(|a| resettable(a)).ok_or_else(bad)?;
+        if ct_eq(sig.as_bytes(), reset_token(sh, &a.username, exp, &a.password_hash).as_bytes()) { Ok(a.username.clone()) } else { Err(bad()) }
+    };
+    // verify the link, then the password policy (a weak password does not burn the link), hash outside the lock
+    let name = check(&sh.accounts.read().unwrap_or_else(|e| e.into_inner()))?;
+    crate::accounts::password_policy(&password, &name).map_err(|e| err(400, e))?;
+    let h = crate::accounts::hash_password(&password).map_err(|_| err(500, "could not hash password"))?;
+    let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
+    check(&acc)?; // re-check under the write lock: two simultaneous uses of one link cannot both win
+    let a = acc.find_mut(&name).ok_or_else(bad)?;
+    a.password_hash = h;
+    a.password_changed_unix = now_unix();
+    a.verified = true; // receiving the link proves control of the address
+    acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save account"))?;
+    drop(acc);
+    sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.user != name);
+    sh.fails.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.contains(&name));
+    ok(json!({"ok": true, "username": name}))
+}
+
+fn password_change(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
+    if u.role == Role::Tester {
+        return Err(err(403, "the shared test account's password can only be rotated by the administrator"));
+    }
+    rate(sh, format!("pwchange|{}", u.name), 8.0, 8.0 / 600.0)?;
+    let b = read_json(req)?;
+    let (current, password) = (b["current"].as_str().unwrap_or(""), b["password"].as_str().unwrap_or(""));
+    if sh.accounts.read().unwrap_or_else(|e| e.into_inner()).authenticate(&u.name, current).is_none() {
+        return Err(err(403, "current password is incorrect"));
+    }
+    crate::accounts::password_policy(password, &u.name).map_err(|e| err(400, e))?;
+    let h = crate::accounts::hash_password(password).map_err(|_| err(500, "could not hash password"))?;
+    {
+        let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
+        let a = acc.find_mut(&u.name).ok_or_else(|| err(401, "account gone"))?;
+        a.password_hash = h;
+        a.password_changed_unix = now_unix();
+        acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save account"))?;
+    }
+    // every OTHER session of this user is signed out; the one making the request stays
+    let keep = bearer(req).unwrap_or_default();
+    sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|t, s| s.user != u.name || *t == keep);
+    ok(json!({"ok": true}))
+}
+
+fn account_delete(sh: &Shared, u: &AuthUser, req: &mut Request) -> ApiResult {
+    match u.role {
+        Role::Admin | Role::Tester => return Err(err(403, "admin and test accounts are managed by the administrator")),
+        Role::Pro => return Err(err(409, "cancel your Pro subscription first (it downgrades the account), then delete it")),
+        Role::User => {}
+    }
+    rate(sh, format!("pwchange|{}", u.name), 8.0, 8.0 / 600.0)?;
+    let b = read_json(req)?;
+    if sh.accounts.read().unwrap_or_else(|e| e.into_inner()).authenticate(&u.name, b["password"].as_str().unwrap_or("")).is_none() {
+        return Err(err(403, "password is incorrect"));
+    }
+    // refuse while work is in flight (cancel or wait), then erase everything the user owns
+    let mut dirs = Vec::new();
+    {
+        let mut jobs = sh.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut up = sh.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.values().any(|j| j.owner == u.name && matches!(j.state, JobState::Queued | JobState::Running)) || up.values().any(|x| x.owner == u.name && x.busy) {
+            return Err(err(409, "you have a job or upload in progress; cancel it or wait for it to finish, then delete the account"));
+        }
+        jobs.retain(|_, j| if j.owner == u.name { dirs.push(j.dir.clone()); false } else { true });
+        up.retain(|_, x| if x.owner == u.name { dirs.push(x.dir.clone()); false } else { true });
+    }
+    {
+        let mut acc = sh.accounts.write().unwrap_or_else(|e| e.into_inner());
+        acc.remove(&u.name);
+        acc.save(&sh.cfg.accounts_path).map_err(|_| err(500, "could not save accounts"))?;
+    }
+    sh.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.user != u.name);
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    ok(json!({"deleted": true}))
+}
+
 fn billing_link(sh: &Shared, u: &AuthUser) -> ApiResult {
     let Some(base) = &sh.cfg.payment_link else { return Err(err(404, "billing is not enabled")) };
     if u.role != Role::User {
@@ -1327,6 +1453,8 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
         (Method::Get, ["api", "config"]) => return public_config(sh),
         (Method::Post, ["api", "signup"]) => return signup(sh, req, ip),
         (Method::Get, ["api", "verify"]) => return verify_email(sh, q, ip),
+        (Method::Post, ["api", "password", "forgot"]) => return password_forgot(sh, req, ip),
+        (Method::Post, ["api", "password", "reset"]) => return password_reset(sh, req, ip),
         (Method::Post, ["api", "stripe", "webhook"]) => return stripe_webhook(sh, req),
         _ => {}
     }
@@ -1343,6 +1471,8 @@ fn route(sh: &Arc<Shared>, req: &mut Request, ip: &str) -> ApiResult {
             ok(json!({"ok": true}))
         }
         (Method::Get, ["api", "billing", "link"]) => billing_link(sh, &u),
+        (Method::Post, ["api", "password", "change"]) => password_change(sh, &u, req),
+        (Method::Delete, ["api", "account"]) => account_delete(sh, &u, req),
         (Method::Get, ["api", "me"]) => ok(json!({"username": u.name, "role": role_name(u.role), "limits": limits_json(&u.limits), "jobs_this_month": month_jobs(sh, &u.name)})),
         (Method::Post, ["api", "uploads"]) => upload_create(sh, &u, req),
         (Method::Get, ["api", "uploads", id]) => {

@@ -204,6 +204,13 @@ pub fn password_policy(pw: &str, username: &str) -> std::result::Result<(), Stri
 }
 
 impl Store {
+    /// Remove an account entirely. Returns whether it existed.
+    pub fn remove(&mut self, username: &str) -> bool {
+        let u = username.trim().to_ascii_lowercase();
+        let n = self.accounts.len();
+        self.accounts.retain(|a| a.username != u);
+        self.accounts.len() != n
+    }
     pub fn find_by_email(&self, email: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.email.as_deref() == Some(email))
     }

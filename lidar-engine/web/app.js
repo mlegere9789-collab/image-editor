@@ -141,12 +141,39 @@ $('mk').onclick = async () => {
   } catch (e) { $('newpw').textContent = e.message; }
 };
 
-// ---- self-service sign-up, email verification, upgrade
+// ---- self-service sign-up, email verification, password reset/change, account deletion, upgrade
+let resetToken = '';
+const only = (id) => { for (const p of ['loginPanel', 'signupPanel', 'forgotPanel', 'resetPanel']) $(p).classList.toggle('hidden', p !== id); };
+$('showForgot').onclick = (e) => { e.preventDefault(); only('forgotPanel'); };
+$('forgotBack').onclick = () => only('loginPanel');
+$('forgotBtn').onclick = async () => {
+  $('forgotMsg').className = 'err'; $('forgotMsg').textContent = '';
+  try { const r = await api('POST', '/api/password/forgot', { email: $('fg_email').value }); $('forgotMsg').className = 'muted'; $('forgotMsg').textContent = r.message + ' (the link works once and expires in 1 hour).'; }
+  catch (e) { $('forgotMsg').textContent = e.message; }
+};
+$('resetBtn').onclick = async () => {
+  $('resetMsg').className = 'err'; $('resetMsg').textContent = '';
+  try { await api('POST', '/api/password/reset', { token: resetToken, password: $('rs_pw').value }); $('rs_pw').value = ''; resetToken = ''; only('loginPanel'); $('loginErr').className = 'muted'; $('loginErr').textContent = 'Password changed. Sign in with the new password.'; }
+  catch (e) { $('resetMsg').textContent = e.message; }
+};
+$('cpBtn').onclick = async () => {
+  $('cpMsg').className = 'err'; $('cpMsg').textContent = '';
+  try { await api('POST', '/api/password/change', { current: $('cp_cur').value, password: $('cp_new').value }); $('cp_cur').value = $('cp_new').value = ''; $('cpMsg').className = 'muted'; $('cpMsg').textContent = 'Password changed. Your other sessions were signed out.'; }
+  catch (e) { $('cpMsg').textContent = e.message; }
+};
+$('daBtn').onclick = async () => {
+  $('daMsg').textContent = '';
+  if (!confirm('Permanently delete your account and all your data?')) return;
+  try { await api('DELETE', '/api/account', { password: $('da_pw').value }); $('da_pw').value = ''; signOut(); only('loginPanel'); $('loginErr').className = 'muted'; $('loginErr').textContent = 'Your account and data were deleted.'; }
+  catch (e) { $('daMsg').textContent = e.message; }
+};
 async function initPublic() {
   try {
     const c = await api('GET', '/api/config');
     $('signupToggle').classList.toggle('hidden', !c.signup_open);
   } catch {}
+  const rs = new URLSearchParams(location.search).get('reset');
+  if (rs) { resetToken = rs; $('loginPanel').classList.add('hidden'); $('resetPanel').classList.remove('hidden'); history.replaceState(null, '', location.pathname); }
   const v = new URLSearchParams(location.search).get('verify');
   if (v) {
     const box = $('verifyMsg'); box.classList.remove('hidden');
@@ -155,8 +182,8 @@ async function initPublic() {
     history.replaceState(null, '', location.pathname);
   }
 }
-$('showSignup').onclick = (e) => { e.preventDefault(); $('loginPanel').classList.add('hidden'); $('signupPanel').classList.remove('hidden'); };
-$('backLogin').onclick = () => { $('signupPanel').classList.add('hidden'); $('loginPanel').classList.remove('hidden'); };
+$('showSignup').onclick = (e) => { e.preventDefault(); only('signupPanel'); };
+$('backLogin').onclick = () => only('loginPanel');
 $('signupBtn').onclick = async () => {
   $('signupMsg').className = 'err'; $('signupMsg').textContent = '';
   try {

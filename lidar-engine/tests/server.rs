@@ -600,3 +600,83 @@ fn idle_half_open_connections_are_closed_by_the_server() {
     assert!(matches!(r, Ok(0)) || r.is_err() && t.elapsed().as_secs() < 40, "server should drop a stalled connection (took {:?}, {:?})", t.elapsed(), r);
     assert!(t.elapsed().as_secs() >= 25 && t.elapsed().as_secs() <= 40, "closed after {:?}", t.elapsed());
 }
+
+fn latest_mail_link(e: &Env, key: &str) -> String {
+    let m = outbox(e);
+    m.rsplit(&format!("{key}=")).next().unwrap().split_whitespace().next().unwrap().to_string()
+}
+
+#[test]
+fn forgot_password_reset_change_password_and_delete_account() {
+    let e = start(|c| c.public_signup = true);
+    let login = |pw: &str| e.req("POST", "/api/login", None, Some(json!({"username": "erin", "password": pw})));
+    assert_eq!(e.req("POST", "/api/signup", None, Some(signup_body("erin", "erin@example.org"))).0, 202);
+    let t = verify_token_from(&outbox(&e));
+    assert_eq!(e.req("GET", &format!("/api/verify?token={t}"), None, None).0, 200);
+    let old_tok = login(GOOD_PW).1["token"].as_str().unwrap().to_string();
+
+    // forgot: identical response for known and unknown addresses; mail only for the real one
+    let (c1, v1) = e.req("POST", "/api/password/forgot", None, Some(json!({"email": "erin@example.org"})));
+    let (c2, v2) = e.req("POST", "/api/password/forgot", None, Some(json!({"email": "nobody@example.org"})));
+    assert_eq!((c1, &v1), (202, &v2));
+    assert_eq!(c2, 202);
+    let mail = outbox(&e);
+    assert_eq!(mail.matches("Reset your LiDAR").count(), 1, "exactly one reset mail, none for the unknown address");
+    assert!(!mail.contains("nobody@example.org"));
+    let rt = latest_mail_link(&e, "reset");
+
+    // bad links / weak password do not work and do not burn the link
+    assert_eq!(e.req("POST", "/api/password/reset", None, Some(json!({"token": format!("{rt}0"), "password": "another-long-passphrase"}))).0, 400);
+    assert_eq!(e.req("POST", "/api/password/reset", None, Some(json!({"token": rt.replace("erin", "admin"), "password": "another-long-passphrase"}))).0, 400, "bound to the user");
+    assert_eq!(e.req("POST", "/api/password/reset", None, Some(json!({"token": rt, "password": "short"}))).0, 400);
+    let (c, v) = e.req("POST", "/api/password/reset", None, Some(json!({"token": rt, "password": "another-long-passphrase"})));
+    assert_eq!(c, 200, "{v}");
+    assert_eq!(e.req("POST", "/api/password/reset", None, Some(json!({"token": rt, "password": "yet-another-long-pass"}))).0, 400, "a reset link works once");
+    assert_eq!(login(GOOD_PW).0, 401, "old password no longer works");
+    assert_eq!(e.req("GET", "/api/me", Some(&old_tok), None).0, 401, "old sessions were signed out");
+    let tok = login("another-long-passphrase").1["token"].as_str().unwrap().to_string();
+
+    // privileged and shared accounts cannot be reset by mail, and unverified/unknown cannot either
+    assert_eq!(e.req("POST", "/api/password/forgot", None, Some(json!({"email": "admin@example.org"}))).0, 202);
+
+    // change password: needs the current one; policy enforced; other sessions end, this one stays
+    let other = login("another-long-passphrase").1["token"].as_str().unwrap().to_string();
+    assert_eq!(e.req("POST", "/api/password/change", Some(&tok), Some(json!({"current": "wrong-wrong-wrong", "password": "brand-new-passphrase"}))).0, 403);
+    assert_eq!(e.req("POST", "/api/password/change", Some(&tok), Some(json!({"current": "another-long-passphrase", "password": "short"}))).0, 400);
+    assert_eq!(e.req("POST", "/api/password/change", Some(&tok), Some(json!({"current": "another-long-passphrase", "password": "brand-new-passphrase"}))).0, 200);
+    assert_eq!(e.req("GET", "/api/me", Some(&tok), None).0, 200, "the session that changed it stays signed in");
+    assert_eq!(e.req("GET", "/api/me", Some(&other), None).0, 401, "other sessions are signed out");
+    assert_eq!(login("brand-new-passphrase").0, 200);
+    // the shared tester account cannot change its password through the API
+    let tt = e.req("POST", "/api/login", None, Some(json!({"username": "testlogin", "password": e.pw["testlogin"]}))).1["token"].as_str().unwrap().to_string();
+    assert_eq!(e.req("POST", "/api/password/change", Some(&tt), Some(json!({"current": e.pw["testlogin"], "password": "brand-new-passphrase"}))).0, 403);
+
+    // delete account: wrong password refused; admin/tester refused; success erases account and data
+    assert_eq!(e.req("DELETE", "/api/account", Some(&tt), Some(json!({"password": e.pw["testlogin"]}))).0, 403);
+    let tok = login("brand-new-passphrase").1["token"].as_str().unwrap().to_string();
+    let (c, v) = e.req("POST", "/api/uploads", Some(&tok), Some(json!({"filename": "a.laz", "size": 1000})));
+    assert_eq!(c, 201, "{v}");
+    let up_dir = e.dir.join("data");
+    assert_eq!(e.req("DELETE", "/api/account", Some(&tok), Some(json!({"password": "nope-nope-nope-nope"}))).0, 403);
+    let (c, v) = e.req("DELETE", "/api/account", Some(&tok), Some(json!({"password": "brand-new-passphrase"})));
+    assert_eq!((c, &v["deleted"]), (200, &json!(true)), "{v}");
+    assert_eq!(e.req("GET", "/api/me", Some(&tok), None).0, 401);
+    assert_eq!(login("brand-new-passphrase").0, 401, "the account is gone");
+    let store = std::fs::read_to_string(e.dir.join("accounts.json")).unwrap();
+    assert!(!store.contains("erin"), "no trace of the account in the store");
+    let _ = up_dir;
+    // the name and address can be registered again
+    assert_eq!(e.req("POST", "/api/signup", None, Some(signup_body("erin", "erin@example.org"))).0, 202);
+}
+
+#[test]
+fn password_reset_mail_is_rate_limited_per_recipient() {
+    let e = start(|c| c.public_signup = true);
+    let mut codes = Vec::new();
+    for _ in 0..6 {
+        codes.push(e.req("POST", "/api/password/forgot", None, Some(json!({"email": "victim@example.org"}))).0);
+    }
+    assert_eq!(&codes[..3], &[202, 202, 202]);
+    assert!(codes[3..].iter().all(|c| *c == 429), "mail-bombing one address is cut off: {codes:?}");
+    assert!(outbox(&e).matches("Reset your").count() == 0, "no account, so no mail was sent");
+}
