@@ -1,5 +1,8 @@
 # Build context is lidar-engine/ (see docker-compose.yml)
 FROM rust:1-bookworm AS build
+# Optional: *.crt files placed in deploy/extra-ca/ are trusted during the build (corporate TLS-inspecting proxies)
+COPY deploy/extra-ca/ /usr/local/share/ca-certificates/extra/
+RUN update-ca-certificates
 RUN rustup target add wasm32-unknown-unknown
 WORKDIR /src
 COPY . .

@@ -179,9 +179,14 @@ docker compose exec app rm  /data/FIRST_RUN_CREDENTIALS.txt
 `deploy/` also has a hardened systemd unit for bare metal. The compose file publishes only Caddy (80/443); Caddy
 terminates TLS, enforces slow-body timeouts (3 min per 8 MB chunk), caps request bodies at 17 MB and overwrites
 `X-Forwarded-For`. The entrypoint (tested) bootstraps the accounts on first run and wires SMTP via `msmtp`.
-The container image itself has not been built in this sandbox (no Docker daemon): the Dockerfile's build steps
-were verified from a fresh clone (`cargo build --release && ./build-wasm.sh`, then the real entrypoint serving
-`app.html` and the wasm file with the right MIME type).
+**Verified in a real Docker daemon:** the image builds (144 MB; full release build + wasm inside the container),
+runs as non-root uid 10001 with `--read-only --cap-drop ALL --security-opt no-new-privileges`, creates the first-run
+accounts (0600), reports `healthy`, and processes a 20M-point upload to signed-download PNGs in 3.6 s. The Caddyfile
+passes `caddy validate`, the compose file passes `docker compose config`, and with real Caddy in front of the real
+container: a spoofed `X-Forwarded-For` is overwritten (the app sees the true client), a 20 MB body is refused with
+413, and the security headers are present. Caveats: this sandbox needed host networking and a TLS-inspecting proxy,
+so the verification build used the same Dockerfile with only `apt` switched to HTTPS (and the proxy CA supplied via
+`deploy/extra-ca/`); the full compose stack (bridge networks) and public TLS issuance were not brought up here.
 
 Deploy notes: bind to localhost and put Caddy/nginx in front for TLS, request timeouts and
 `--trust-proxy` (only then is `X-Forwarded-For` used for lockouts). Run as an unprivileged user with the
