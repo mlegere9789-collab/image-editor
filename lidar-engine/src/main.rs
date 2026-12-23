@@ -411,6 +411,11 @@ fn main() -> Result<()> {
             };
             if let Some(s) = scale {
                 sc = s.max(1);
+            } else {
+                // small grids (sparse data, coarse auto resolution) would give thumbnail-sized PNGs: upsample the DEM
+                // (smooth bilinear before shading) so the long side is at least ~1,600 px
+                let need = (1600.0 / dem.w.max(dem.h) as f64).ceil() as usize;
+                sc = sc.max(need.clamp(1, 128));
             }
             while sc > 1 && dem.w * dem.h * sc * sc > max_pixels {
                 sc -= 1;

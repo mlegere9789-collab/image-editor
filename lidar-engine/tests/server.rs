@@ -517,6 +517,9 @@ fn csv_xyz_and_ply_uploads_process_end_to_end_and_garbage_is_rejected() {
     let url = l["links"].as_array().unwrap().iter().find(|x| x["file"] == "hillshade.png").unwrap()["url"].as_str().unwrap().to_string();
     let (code, _, body) = unwrap_resp(ureq::get(&format!("{}{url}", e.base)).call());
     assert_eq!((code, &body[..4]), (200, &b"\x89PNG"[..]));
+    // a 60 x 60 m sparse input must not produce a thumbnail: PNG IHDR width/height are at bytes 16..24
+    let (pw, ph) = (u32::from_be_bytes(body[16..20].try_into().unwrap()), u32::from_be_bytes(body[20..24].try_into().unwrap()));
+    assert!(pw >= 1000 && ph >= 1000, "output should be at least ~1,000 px, got {pw}x{ph}");
     // prose named .csv is refused at upload-complete with a reason
     let junk = e.dir.join("junk.csv");
     std::fs::write(&junk, "name,city\nalice,paris\nbob,rome\n".repeat(30)).unwrap();
