@@ -564,3 +564,39 @@ fn restart_keeps_finished_results_and_refunds_interrupted_jobs() {
     let used = e.req("GET", "/api/me", Some(&t), None).1["jobs_this_month"].as_u64().unwrap();
     if c2 == 404 { assert_eq!(used, 1, "interrupted job refunded"); } else { assert_eq!(j2["state"], "done"); assert_eq!(used, 2); }
 }
+
+#[test]
+fn declared_giant_content_length_cannot_crash_the_server() {
+    // Regression: tiny_http allocated Content-Length bytes when dropping a request whose body was not read, so a
+    // single unauthenticated request with a 10 TB length aborted the process.
+    use std::io::{Read, Write};
+    let e = start(|_| {});
+    let addr = e.base.trim_start_matches("http://").to_string();
+    for path in ["/api/login", "/api/uploads/x?offset=0", "/api/stripe/webhook", "/nonexistent"] {
+        for method in ["POST", "PUT"] {
+            let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            write!(c, "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000000000\r\n\r\n").unwrap();
+            let mut first = [0u8; 12];
+            let _ = c.read(&mut first);
+            drop(c);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(e.req("GET", "/api/config", None, None).0, 200, "the server must still be alive");
+}
+
+#[test]
+fn idle_half_open_connections_are_closed_by_the_server() {
+    use std::io::{Read, Write};
+    let e = start(|_| {});
+    let addr = e.base.trim_start_matches("http://").to_string();
+    let mut c = std::net::TcpStream::connect(&addr).unwrap();
+    c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ").unwrap(); // never finishes the request
+    c.set_read_timeout(Some(std::time::Duration::from_secs(45))).unwrap();
+    let t = std::time::Instant::now();
+    let mut b = [0u8; 16];
+    let r = c.read(&mut b);
+    assert!(matches!(r, Ok(0)) || r.is_err() && t.elapsed().as_secs() < 40, "server should drop a stalled connection (took {:?}, {:?})", t.elapsed(), r);
+    assert!(t.elapsed().as_secs() >= 25 && t.elapsed().as_secs() <= 40, "closed after {:?}", t.elapsed());
+}

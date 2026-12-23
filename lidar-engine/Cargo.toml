@@ -26,6 +26,11 @@ sha2 = ["dep:sha2"]
 libc = ["dep:libc"]
 e57 = ["dep:e57"]
 
+# tiny_http 0.12.0 with one security patch (see vendor/tiny_http/src/util/equal_reader.rs): the Drop impl allocated
+# as many bytes as the client's Content-Length header claimed.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
+
 [dependencies]
 laz = { version = "0.14", default-features = false }
 rayon = { version = "1", optional = true }

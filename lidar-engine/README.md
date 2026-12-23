@@ -210,6 +210,17 @@ a ~260 GB buffer (abort), and header bounds of NaN/1e300 were not validated. Fin
 that scales with input size (5 min + 3 min per GB, capped by the server setting) so a stalled job cannot hold the
 worker for hours. Not fuzzed: GeoTIFF/ASC inputs and the WebAssembly build's own parsing path.
 
+### HTTP-level abuse probe
+Path traversal (`/../`, `%2e%2e`, `/dl/../`), requests for `accounts.json`/`secret.key`/dotfiles/test scripts, null bytes,
+CRLF injection, request-smuggling shapes (duplicate `Content-Length`, `Content-Length` + `chunked`), 200 KB headers, 5,000
+headers, 100 KB URLs, deep-nested JSON, `TRACE`, garbage bytes, `Expect: 100-continue` with a 10 TB body, and 400
+simultaneous half-open (slowloris) connections: all answered 4xx or closed, none crashed the server. **This probe found a
+real remote-crash bug:** `tiny_http` 0.12 allocated as many bytes as the client's `Content-Length` header *claimed*
+whenever a handler rejected a request without reading its body, so one unauthenticated `POST` with
+`Content-Length: 10000000000000` aborted the whole process (it also had no read timeout, so idle connections lived
+forever). Both are fixed in a vendored, 2-spot-patched copy of the crate (`vendor/tiny_http`, MIT/Apache, patches
+marked `LOCAL PATCH`); regression tests fail on the stock crate (process abort) and pass on the patched one.
+
 ## Load test (real server binary, 4 cores)
 **Larger run:** 60 users calling the API continuously (76,600 requests in 61 s = 1,248/s) while 4 users repeatedly uploaded
 80 MB files and ran jobs (16 jobs): 0 errors, p50 2.1 ms / p95 19.8 ms / p99 35.9 ms, all 16 jobs done (slowest
