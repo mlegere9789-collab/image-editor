@@ -49,6 +49,10 @@ impl Accum {
         if !(w_m > 0.0 && h_m > 0.0) {
             return Err("empty bounds".into());
         }
+        let (fw, fh) = (w_m / res + 1.0, h_m / res + 1.0);
+        if !(fw.is_finite() && fh.is_finite()) || fw * fh > max_cells as f64 {
+            return Err(format!("grid would be {fw:.0} x {fh:.0} cells (limit {max_cells}); coarser resolution needed or header bounds are corrupt").into());
+        }
         let w = (w_m / res).ceil() as usize + 1;
         let h = (h_m / res).ceil() as usize + 1;
         if w * h > max_cells {

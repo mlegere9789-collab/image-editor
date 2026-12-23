@@ -909,6 +909,10 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
             }
         })
     });
+    // generous but proportional: 5 min + 3 min per GB of input, never above the configured cap. A corrupt file that
+    // somehow stalls the engine can then hold the worker for minutes, not hours.
+    let in_bytes = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
+    let time_limit = Duration::from_secs(300 + 180 * in_bytes / 1_000_000_000).min(sh.cfg.job_timeout);
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -917,7 +921,7 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
             Err(_) => break None,
         }
         let cancelled = sh.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(id).map(|j| j.state == JobState::Cancelled).unwrap_or(true);
-        if cancelled || started.elapsed() > sh.cfg.job_timeout || sh.stop.load(Ordering::SeqCst) {
+        if cancelled || started.elapsed() > time_limit || sh.stop.load(Ordering::SeqCst) {
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.wait();
             if let Some(r) = reader {

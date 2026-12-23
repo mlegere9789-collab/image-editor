@@ -61,6 +61,16 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
     let compressed = fmt_byte & 0x80 != 0;
     let point_format = fmt_byte & 0x3f;
     let record_len = u16le(&h, 105) as usize;
+    // the record length must fit the point format (+ a bounded number of extra bytes): a corrupted value would
+    // otherwise turn into multi-hundred-GB buffer allocations
+    const MIN_LEN: [usize; 11] = [20, 28, 26, 34, 57, 63, 30, 36, 38, 59, 67];
+    if point_format as usize >= MIN_LEN.len() {
+        return Err(format!("unsupported or corrupt LAS point format {point_format}").into());
+    }
+    let min_len = MIN_LEN[point_format as usize];
+    if record_len < min_len || record_len > min_len + 4096 {
+        return Err(format!("corrupt LAS header: record length {record_len} does not fit point format {point_format}").into());
+    }
     let mut num_points = u32le(&h, 107) as u64;
     if version.1 >= 4 && n >= 375 {
         let n64 = u64le(&h, 247);
@@ -79,6 +89,9 @@ pub fn read_info<R: Read + Seek>(r: &mut R) -> Result<(LasInfo, Option<laz::LazV
     let min = [f64le(&h, 187), f64le(&h, 203), f64le(&h, 219)];
     if scale.iter().any(|s| !(*s > 0.0)) {
         return Err("invalid LAS scale factors".into());
+    }
+    if !min.iter().chain(max.iter()).chain(offset.iter()).all(|v| v.is_finite() && v.abs() < 1.0e12) {
+        return Err("LAS header bounds are not valid numbers (corrupt file?)".into());
     }
 
     let mut laz = None;
@@ -449,6 +462,12 @@ impl PointReader {
         let mut br = BufReader::with_capacity(8 << 20, f);
         let (info, vlr) = read_info(&mut br)?;
         br.seek(SeekFrom::Start(info.data_offset))?;
+        if !info.compressed {
+            let len = std::fs::metadata(path)?.len();
+            if info.data_offset + info.num_points.saturating_mul(info.record_len as u64) > len {
+                return Err("file is truncated: the header promises more points than the file contains".into());
+            }
+        }
         let remaining = info.num_points;
         let src = if info.compressed {
             Source::Laz(ChunkIndex::open(path, &info, vlr.unwrap(), fast)?)
@@ -476,7 +495,7 @@ impl PointReader {
     pub fn read_batch(&mut self, buf: &mut Vec<u8>, max_points: usize) -> Result<usize> {
         match &mut self.src {
             Source::Raw(r) => {
-                let n = (self.remaining as usize).min(max_points);
+                let n = (self.remaining as usize).min(max_points).min((256 << 20) / self.info.record_len.max(1)).max(1).min(self.remaining as usize);
                 if n == 0 {
                     return Ok(0);
                 }

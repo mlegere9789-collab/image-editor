@@ -287,7 +287,9 @@ fn for_each_e57(path: &Path, f: &mut dyn FnMut(Pt), skipped: &mut u64) -> Result
                     CartesianCoordinate::Valid { x, y, z } if x.is_finite() && y.is_finite() && z.is_finite() => f((x, y, z, 0)),
                     _ => *skipped += 1,
                 },
-                Err(_) => *skipped += 1,
+                // a read error means the data is corrupt (or truncated): the iterator may keep failing forever,
+                // so stop at once rather than counting errors
+                Err(e) => return Err(format!("E57 point data is corrupt or truncated: {e}").into()),
             }
         }
     }
@@ -296,11 +298,22 @@ fn for_each_e57(path: &Path, f: &mut dyn FnMut(Pt), skipped: &mut u64) -> Result
 
 fn for_each(path: &Path, f: &mut dyn FnMut(Pt), skipped: &mut u64) -> Result<()> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "ply" => for_each_ply(path, f, skipped),
-        "e57" => for_each_e57(path, f, skipped),
-        _ => for_each_text(path, f, skipped),
-    }
+    // coordinates beyond any real survey (corrupt bytes decoding to 1e100, say) are dropped as invalid
+    let bad = std::cell::Cell::new(0u64);
+    let mut g = |p: Pt| {
+        if p.0.abs() <= 1.0e9 && p.1.abs() <= 1.0e9 && p.2.abs() <= 1.0e7 {
+            f(p)
+        } else {
+            bad.set(bad.get() + 1)
+        }
+    };
+    let r = match ext.as_str() {
+        "ply" => for_each_ply(path, &mut g, skipped),
+        "e57" => for_each_e57(path, &mut g, skipped),
+        _ => for_each_text(path, &mut g, skipped),
+    };
+    *skipped += bad.get();
+    r
 }
 
 /// Cheap validation for uploads: parses the header / first lines only.

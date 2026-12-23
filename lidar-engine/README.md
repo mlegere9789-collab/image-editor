@@ -179,6 +179,10 @@ docker compose exec app rm  /data/FIRST_RUN_CREDENTIALS.txt
 `deploy/` also has a hardened systemd unit for bare metal. The compose file publishes only Caddy (80/443); Caddy
 terminates TLS, enforces slow-body timeouts (3 min per 8 MB chunk), caps request bodies at 17 MB and overwrites
 `X-Forwarded-For`. The entrypoint (tested) bootstraps the accounts on first run and wires SMTP via `msmtp`.
+**Full stack verified over HTTPS** (app + real Caddy on a Docker network, `localhost` with Caddy's internal CA): HTTP->HTTPS
+308, TLS 1.3, HSTS + CSP, the app port unreachable except through Caddy, self sign-up with a working emailed verification link
+(correct `https://` base URL), an 80 MB chunked upload, job and signed PNG download all through the proxy.
+
 **Verified in a real Docker daemon:** the image builds (144 MB; full release build + wasm inside the container),
 runs as non-root uid 10001 with `--read-only --cap-drop ALL --security-opt no-new-privileges`, creates the first-run
 accounts (0600), reports `healthy`, and processes a 20M-point upload to signed-download PNGs in 3.6 s. The Caddyfile
@@ -186,7 +190,7 @@ passes `caddy validate`, the compose file passes `docker compose config`, and wi
 container: a spoofed `X-Forwarded-For` is overwritten (the app sees the true client), a 20 MB body is refused with
 413, and the security headers are present. Caveats: this sandbox needed host networking and a TLS-inspecting proxy,
 so the verification build used the same Dockerfile with only `apt` switched to HTTPS (and the proxy CA supplied via
-`deploy/extra-ca/`); the full compose stack (bridge networks) and public TLS issuance were not brought up here.
+`deploy/extra-ca/`); public TLS issuance (Let's Encrypt for a real domain) was not exercised here.
 
 Deploy notes: bind to localhost and put Caddy/nginx in front for TLS, request timeouts and
 `--trust-proxy` (only then is `X-Forwarded-For` used for lockouts). Run as an unprivileged user with the
@@ -194,6 +198,17 @@ data directory on a disk sized for ~2x your largest allowed upload x concurrent 
 usage counts is in memory and in `data/`: a restart clears queued jobs and in-flight uploads.
 Not built yet: self-service sign-up + email verification, payments, per-IP global rate limiting, server-side
 E57/PLY/XYZ conversion, a real ground filter.
+
+## Robustness against malicious / corrupt uploads
+The server accepts untrusted files, so the engine was fuzzed: ~4,600 randomly corrupted files (truncations, bit flips,
+header/VLR hammering, corrupted chunk tables and tails, zero-byte insertions) across LAZ v2, LAS 1.4 LAZ, uncompressed
+LAS, CSV, XYZ, PLY ascii/binary and E57, each run with the same style of memory/CPU limits as a job. Fuzzing found and
+fixed four real bugs: corrupt E57 data hung the converter forever (errors were counted instead of fatal), a single
+1e100 coordinate overflowed the grid-size arithmetic to zero cells (panic), a corrupted LAS record length requested
+a ~260 GB buffer (abort), and header bounds of NaN/1e300 were not validated. Final rounds: 1,600 + 1,800 files with
+0 hangs, 0 panics, 0 aborts. Every one of those has a regression test. Jobs are additionally bounded by a time limit
+that scales with input size (5 min + 3 min per GB, capped by the server setting) so a stalled job cannot hold the
+worker for hours. Not fuzzed: GeoTIFF/ASC inputs and the WebAssembly build's own parsing path.
 
 ## Load test (real server binary, 4 cores)
 **Larger run:** 60 users calling the API continuously (76,600 requests in 61 s = 1,248/s) while 4 users repeatedly uploaded

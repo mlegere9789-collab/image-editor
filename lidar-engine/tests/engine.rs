@@ -481,3 +481,79 @@ fn feet_data_is_converted_so_heights_and_slopes_are_right() {
     assert!((slope - 0.5f32.atan().to_degrees()).abs() < 0.3, "slope {slope} should be atan(0.5)=26.57 whatever the units");
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn corrupted_e57_fails_fast_instead_of_hanging() {
+    // Regression: bit-flipped E57 files used to loop forever (read errors were counted, not fatal).
+    let src = std::fs::read(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/bunnyFloat.e57")).unwrap();
+    let d = tmpdir("e57fuzz");
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    for case in 0..8 {
+        let mut b = src.clone();
+        for _ in 0..(1 + next() % 25) { let i = (next() % b.len() as u64) as usize; b[i] ^= 1 << (next() % 8); }
+        let (f, out) = (d.join(format!("c{case}.e57")), d.join(format!("c{case}.las")));
+        std::fs::write(&f, &b).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(convert::to_las(&f, &out).is_ok()); });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|_| panic!("corrupted E57 case {case} hung"));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn absurd_coordinates_and_corrupt_headers_fail_cleanly_not_with_panics() {
+    use std::io::Write;
+    let d = tmpdir("absurd");
+    // a CSV where one coordinate is 1e100: that point is dropped, the rest renders normally
+    let mut f = std::fs::File::create(d.join("big.csv")).unwrap();
+    writeln!(f, "x,y,z").unwrap();
+    for i in 0..30 { for j in 0..30 { writeln!(f, "{},{},{}", 1000 + i, 2000 + j, 5.0 + 0.1 * i as f64).unwrap(); } }
+    writeln!(f, "1e100,5,5").unwrap();
+    drop(f);
+    let c = convert::to_las(&d.join("big.csv"), &d.join("big.las")).unwrap();
+    assert_eq!((c.points, c.skipped), (900, 1), "the 1e100 point is dropped and counted, the 900 real points kept");
+    assert!(build2(&d.join("big.las"), &B2 { res: Some(1.0), verbose: false, ..Default::default() }).unwrap().valid_count() > 100);
+    // a valid LAS whose header bounds were corrupted to 1e300 / NaN must be a clean error (it used to overflow the grid size)
+    synth::generate(&d.join("h.las"), 20_000, 100.0, false, 1).unwrap();
+    for (off, label) in [(179usize, "max_x = 1e300"), (195, "max_y = NaN")] {
+        let mut b = std::fs::read(d.join("h.las")).unwrap();
+        let v: f64 = if label.contains("NaN") { f64::NAN } else { 1e300 };
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        std::fs::write(d.join("hb.las"), &b).unwrap();
+        let r = build2(&d.join("hb.las"), &B2 { verbose: false, ..Default::default() });
+        assert!(r.is_err(), "{label} must be rejected");
+    }
+    // finite but huge bounds: refused by the cell budget rather than allocating or overflowing
+    let mut b = std::fs::read(d.join("h.las")).unwrap();
+    b[179..187].copy_from_slice(&5.0e8f64.to_le_bytes());
+    std::fs::write(d.join("hb.las"), &b).unwrap();
+    let r = build2(&d.join("hb.las"), &B2 { res: Some(0.01), verbose: false, ..Default::default() });
+    assert!(r.err().map(|e| e.to_string().contains("grid would be")).unwrap_or(false), "extent check");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn corrupt_record_length_and_point_format_are_rejected_up_front() {
+    let d = tmpdir("reclen");
+    synth::generate(&d.join("r.las"), 20_000, 100.0, false, 1).unwrap();
+    let base = std::fs::read(d.join("r.las")).unwrap();
+    for (what, off, bytes) in [("record_len 65535", 105usize, 65535u16.to_le_bytes().to_vec()), ("record_len 3", 105, 3u16.to_le_bytes().to_vec())] {
+        let mut b = base.clone();
+        b[off..off + 2].copy_from_slice(&bytes);
+        std::fs::write(d.join("x.las"), &b).unwrap();
+        let r = build2(&d.join("x.las"), &B2 { verbose: false, ..Default::default() });
+        assert!(r.err().map(|e| e.to_string().contains("corrupt LAS header")).unwrap_or(false), "{what} must be rejected cleanly");
+    }
+    let mut b = base.clone();
+    b[104] = 12; // point format 12 does not exist
+    std::fs::write(d.join("x.las"), &b).unwrap();
+    assert!(build2(&d.join("x.las"), &B2 { verbose: false, ..Default::default() }).is_err());
+    // header claims far more points than the file holds
+    let mut b = base.clone();
+    b[107..111].copy_from_slice(&4_000_000_000u32.to_le_bytes());
+    std::fs::write(d.join("x.las"), &b).unwrap();
+    let r = build2(&d.join("x.las"), &B2 { verbose: false, ..Default::default() });
+    assert!(r.err().map(|e| e.to_string().contains("truncated")).unwrap_or(false));
+    let _ = std::fs::remove_dir_all(d);
+}

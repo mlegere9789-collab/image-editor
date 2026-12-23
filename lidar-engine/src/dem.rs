@@ -76,6 +76,10 @@ pub fn build_from_las(path: &Path, o: &BuildOpts) -> Result<Dem> {
         return Err("LAS header bounds are empty".into());
     }
     let res = o.res.unwrap_or_else(|| auto_res(planned, w_m, h_m, o.max_cells));
+    let (fw, fh) = (w_m / res + 1.0, h_m / res + 1.0);
+    if !(fw.is_finite() && fh.is_finite()) || fw * fh > o.max_cells as f64 {
+        return Err(format!("grid would be {fw:.0} x {fh:.0} cells (limit {}): the data extent is too large or the header bounds are corrupt; use a coarser --res", o.max_cells).into());
+    }
     let w = (w_m / res).ceil() as usize + 1;
     let h = (h_m / res).ceil() as usize + 1;
     if w * h > o.max_cells {
