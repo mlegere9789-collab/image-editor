@@ -680,3 +680,22 @@ fn password_reset_mail_is_rate_limited_per_recipient() {
     assert!(codes[3..].iter().all(|c| *c == 429), "mail-bombing one address is cut off: {codes:?}");
     assert!(outbox(&e).matches("Reset your").count() == 0, "no account, so no mail was sent");
 }
+
+#[test]
+fn engine_sandbox_blocks_network_sockets_without_any_capability() {
+    // the filter is per-thread, so apply it on a throwaway thread and leave the other tests alone
+    let r = std::thread::spawn(|| {
+        let before = std::net::UdpSocket::bind("127.0.0.1:0").is_ok();
+        let installed = lidar_engine::server::deny_network();
+        let after = std::net::UdpSocket::bind("127.0.0.1:0");
+        let tcp = std::net::TcpStream::connect("127.0.0.1:9");
+        let file_ok = std::fs::write(std::env::temp_dir().join(format!("sbx_{}", std::process::id())), b"x").is_ok(); // normal I/O unaffected
+        (before, installed, after.err().map(|e| e.kind()), tcp.err().map(|e| e.kind()), file_ok)
+    })
+    .join()
+    .unwrap();
+    assert!(r.0 && r.1, "sockets worked before and the filter installed: {r:?}");
+    assert_eq!(r.2, Some(std::io::ErrorKind::PermissionDenied), "UDP socket must be denied: {r:?}");
+    assert_eq!(r.3, Some(std::io::ErrorKind::PermissionDenied), "TCP connect must be denied: {r:?}");
+    assert!(r.4, "ordinary file I/O still works");
+}

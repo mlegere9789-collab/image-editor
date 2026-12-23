@@ -875,7 +875,8 @@ fn run_job(sh: &Arc<Shared>, id: &str) {
             lim(libc::RLIMIT_CPU, cpu);
             lim(libc::RLIMIT_FSIZE, 2 << 30);
             lim(libc::RLIMIT_CORE, 0);
-            libc::unshare(libc::CLONE_NEWNET); // best effort: the engine never needs the network
+            libc::unshare(libc::CLONE_NEWNET); // best effort (needs CAP_SYS_ADMIN, absent in a hardened container)
+            deny_network(); // works without any capability: socket()/socketpair() fail for the engine and its children
             Ok(())
         });
     }
@@ -985,6 +986,40 @@ fn finish_job(sh: &Shared, id: &str, state: JobState, error: Option<String>, out
             *c = c.saturating_sub(1);
         }
         save_usage(sh, &us);
+    }
+}
+
+/// Install a seccomp filter on the calling thread (inherited across fork/exec) that makes `socket` and `socketpair`
+/// fail with EPERM and kills the process on any foreign syscall ABI. No capability is needed (unlike a network
+/// namespace), so it also works in a container started with `cap_drop: ALL`. Only async-signal-safe calls, so it is
+/// usable between fork and exec. Returns whether the filter was installed.
+pub fn deny_network() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: u32 = 0xC000_00B7;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return false;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    unsafe {
+        const LD_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+        const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+        const JGE: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
+        const RET: u16 = 0x06;
+        let i = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
+        let prog = [
+            i(LD_ABS, 0, 0, 4),                       // 0: arch
+            i(JEQ, 0, 6, ARCH),                       // 1: not our ABI -> kill
+            i(LD_ABS, 0, 0, 0),                       // 2: syscall number
+            i(JGE, 4, 0, 0x4000_0000),                // 3: x32 ABI range -> kill
+            i(JEQ, 2, 0, libc::SYS_socket as u32),    // 4
+            i(JEQ, 1, 0, libc::SYS_socketpair as u32),// 5
+            i(RET, 0, 0, 0x7fff_0000),                // 6: allow
+            i(RET, 0, 0, 0x0005_0000 | libc::EPERM as u32), // 7: errno EPERM
+            i(RET, 0, 0, 0x8000_0000),                // 8: kill process
+        ];
+        let fp = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_ptr() as *mut libc::sock_filter };
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fp as *const _) == 0
     }
 }
 
