@@ -1,0 +1,25 @@
+# Bare-metal alternative to Docker. Put Caddy/nginx in front (see Caddyfile) and keep this on 127.0.0.1.
+[Unit]
+Description=LiDAR to PNG
+After=network-online.target
+
+[Service]
+User=lidar
+Group=lidar
+WorkingDirectory=/var/lib/lidar
+EnvironmentFile=/etc/lidar.env
+ExecStart=/usr/local/bin/lidar serve --addr 127.0.0.1:8080 --data /var/lib/lidar/server \
+  --accounts /var/lib/lidar/accounts.json --static-dir /usr/local/share/lidar/web --trust-proxy --base-url ${LIDAR_BASE_URL}
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lidar
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,37 @@
+# Usage: cp .env.example .env && edit .env && docker compose up -d --build
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - lidar_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # No published ports: only Caddy can reach the app. Size the disk behind lidar_data for
+    # ~2x (largest allowed upload x concurrent users).
+    deploy:
+      resources:
+        limits:
+          memory: 28g
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - LIDAR_DOMAIN
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+volumes:
+  lidar_data:
+  caddy_data:
